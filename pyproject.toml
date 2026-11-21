@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools==80.10.2", "wheel==0.46.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glancenav"
+version = "0.1.0"
+description = "GlanceNav: efficient vision-and-language navigation with streaming memory and counterfactual rewind (evaluation code)"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12,<3.13"
+# Model environment: the versions every reported result was produced with (see requirements.txt and the README).
+dependencies = [
+    "accelerate==1.13.0",
+    "flash-attn==2.8.3",
+    "flash-linear-attention==0.5.2",
+    "fla-core==0.5.2",
+    "huggingface-hub==1.27.0",
+    "numpy==2.4.4",
+    "pillow==12.2.0",
+    "pyyaml>=6.0.2",
+    "safetensors==0.8.0",
+    "tilelang==0.1.14",
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+    "transformers==5.11.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["qwen_vl*"]

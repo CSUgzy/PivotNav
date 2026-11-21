@@ -1,0 +1,69 @@
+# RxR-CE agent navmesh: vln_rxr.yaml + main_agent height 0.88 / radius 0.18. Used only for the 99 RxR-CE
+# val_unseen episodes in scene oLBMNvg9in8 (configs/eval/rxr_rxrce_agent_episodes.json) whose goal is unreachable
+# on the R2R-agent (1.5 m / 0.1 m) navmesh; their ground-truth actions reach the goal on this navmesh.
+# @package _global_
+
+# RxR-CE English guide episodes (the RxRVLNCE-v1 loader keeps the languages listed below).
+# Episode and ground-truth paths are supplied by the evaluator CLI.
+defaults:
+  - /habitat: habitat_config_base
+  - /habitat/task: vln_r2r
+  - /habitat/simulator/agents@habitat.simulator.agents.main_agent: rgbd_agent
+  - /habitat/dataset: rxrvlnce_v1
+  - /habitat/task/lab_sensors:
+    - gps_sensor
+    - compass_sensor
+  - /habitat/task/measurements/oracle_success@habitat.task.measurements.oracle_success
+  - /habitat/task/measurements/ndtw@habitat.task.measurements.ndtw
+  - _self_
+
+habitat:
+  environment:
+    max_episode_steps: 500
+    iterator_options:
+      max_scene_repeat_steps: 50000
+      shuffle: false
+  simulator:
+    agents:
+      main_agent:
+        # RxR-CE agent footprint (VLN-CE rxr_vlnce_english_task.yaml: HEIGHT 0.88, RADIUS 0.18). Habitat-sim rebuilds
+        # the navmesh whenever the agent's height/radius differ from the loaded one's, so this selects the navmesh
+        # the RxR-CE episodes were generated on. Only the navmesh changes: cameras stay at 1.25 m (rgbd_agent).
+        height: 0.88
+        radius: 0.18
+        sim_sensors:
+          rgb_sensor:
+            width: 640
+            height: 480
+            hfov: 79
+          depth_sensor:
+            width: 640
+            height: 480
+            hfov: 79
+            min_depth: 0.0
+            max_depth: 10.0
+    forward_step_size: 0.25
+    turn_angle: 15
+    habitat_sim_v0:
+      gpu_device_id: 0
+  task:
+    measurements:
+      distance_to_goal:
+        type: DistanceToGoal
+        distance_to: POINT
+      success:
+        type: Success
+        success_distance: 3.0
+      spl:
+        type: SPL
+      ndtw:
+        type: NDTW
+        success_distance: 3.0
+        gt_path: unused-at-load-time
+  dataset:
+    type: RxRVLNCE-v1
+    split: val_unseen
+    roles: [guide]
+    languages: [en-US, en-IN]
+    scenes_dir: data/scene_datasets
+    data_path: data/datasets/rxr/{split}/{split}_{role}.json.gz

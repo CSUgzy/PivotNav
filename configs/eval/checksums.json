@@ -1,0 +1,50 @@
+{
+  "_comment": "SHA256 of the evaluation inputs behind GlanceNav's reported val_unseen results. Verified by scripts/check_data.py.",
+  "annotations": {
+    "datasets/r2r/val_unseen/val_unseen.json.gz": "1767a407e2c8a011fbb7abece76cd64c5b39ff9fa0e9e340ebdce5a490d167c3",
+    "datasets/rxr/val_unseen/val_unseen_guide.json.gz": "93abddce58e8232867a8738daa8107eb82953693a9d5e70779d1eb00386b222a",
+    "datasets/rxr/val_unseen/val_unseen_guide_gt.json.gz": "bdfbb624132501bf297eb0ea16a99e38682668ba5e9ce1554ca5cdcde6b65a0d"
+  },
+  "scenes": {
+    "scene_datasets/mp3d/2azQ1b91cZZ/2azQ1b91cZZ.glb": "982d3028b6fa82ca63930122065597171c8a8e84b17fe4926f67d9489a321444",
+    "scene_datasets/mp3d/2azQ1b91cZZ/2azQ1b91cZZ.navmesh": "7f64fd59beee93adb11772256ebc0894ebb91024cd8504559f7ee904b80b4f49",
+    "scene_datasets/mp3d/8194nk5LbLH/8194nk5LbLH.glb": "40a745d677562da1697de9a5faaeaa51f39e066ffec0fd2b0772f1a3738d7229",
+    "scene_datasets/mp3d/8194nk5LbLH/8194nk5LbLH.navmesh": "888bbdf1f17cab353c06a143f753fec7ce1ce3dfae5919c0fafb4cbbfd5b0f06",
+    "scene_datasets/mp3d/EU6Fwq7SyZv/EU6Fwq7SyZv.glb": "57aef31e1667b6c078b0c722dee83a7e3b616e4f69d0006de5c47cba78507c38",
+    "scene_datasets/mp3d/EU6Fwq7SyZv/EU6Fwq7SyZv.navmesh": "1be0a640e0cfa0af6c01f633191b33a7e1fc58616d33c80b24830a7f0a054a6f",
+    "scene_datasets/mp3d/QUCTc6BB5sX/QUCTc6BB5sX.glb": "8c7b2e79be1632775498206640023831e918d88af80023a00c278694d04ec58f",
+    "scene_datasets/mp3d/QUCTc6BB5sX/QUCTc6BB5sX.navmesh": "5550366a4b7ce8817c3ce4aa69ba21b2e0b30dce7e4075911f57f0528a2395cc",
+    "scene_datasets/mp3d/TbHJrupSAjP/TbHJrupSAjP.glb": "79de4fd9e64ac82a3183e6ecfd007cb3df28d93f8345fa4d5b3c822981418a38",
+    "scene_datasets/mp3d/TbHJrupSAjP/TbHJrupSAjP.navmesh": "e02496af9408e4f04c88ac4bcb6f4cedf40651d14002b10fb34447b1d14332f0",
+    "scene_datasets/mp3d/X7HyMhZNoso/X7HyMhZNoso.glb": "37323649877c8dbee948cf055739251953b74b996ca6f5eb83c742afd8c3f2f7",
+    "scene_datasets/mp3d/X7HyMhZNoso/X7HyMhZNoso.navmesh": "3c41054a76a7a2de05ebf95fe73beb3b47b1e46ac0dfa84014d599aba67c5d40",
+    "scene_datasets/mp3d/Z6MFQCViBuw/Z6MFQCViBuw.glb": "b27e60411c72bff7060f88f6fa1ae15ff8aa871dd4cc0ece675835e123538768",
+    "scene_datasets/mp3d/Z6MFQCViBuw/Z6MFQCViBuw.navmesh": "aef479b2a94c230108e247d3b74e471df9cb7740da108bc7433c2feec0c5abaf",
+    "scene_datasets/mp3d/oLBMNvg9in8/oLBMNvg9in8.glb": "aa1ff80501ad47ca9505616de05f7d383956154fe2b0b523bae1260cdfca2f23",
+    "scene_datasets/mp3d/oLBMNvg9in8/oLBMNvg9in8.navmesh": "686e5c40f85d18d1035d130b401816913a4be251e719d8affded82b39a0ce7d5",
+    "scene_datasets/mp3d/pLe4wQe7qrG/pLe4wQe7qrG.glb": "7faa385a31779ad1c0ef4594507f739840371de75a38b599945521dd26eea3f8",
+    "scene_datasets/mp3d/pLe4wQe7qrG/pLe4wQe7qrG.navmesh": "f1965baab7a21fcf01d48e20279c04449503526419015750edf501678361d1e3",
+    "scene_datasets/mp3d/x8F5xyUWy9e/x8F5xyUWy9e.glb": "9c30281ef4f394a0793ea0612bc24c6631e7de14147181f269c33b18eac8837c",
+    "scene_datasets/mp3d/x8F5xyUWy9e/x8F5xyUWy9e.navmesh": "e1e8e8d367b2e722479189f49134b25d92a5b9352afc49b08f9d74f212dea75b",
+    "scene_datasets/mp3d/zsNo4HB9uLZ/zsNo4HB9uLZ.glb": "3611ac3b2a2b76bb15ab2623054929a932aa40c03786b3890cb17a73eccc5689",
+    "scene_datasets/mp3d/zsNo4HB9uLZ/zsNo4HB9uLZ.navmesh": "495495066a57c1eb662d7a3daa3c73f3889460695db148bd991044eef9b06c42"
+  },
+  "base_model": {
+    "repository": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "files": {
+      "config.json": "ddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670",
+      "preprocessor_config.json": "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516",
+      "video_preprocessor_config.json": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
+      "tokenizer.json": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42",
+      "tokenizer_config.json": "316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8",
+      "chat_template.jinja": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+      "vocab.json": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
+      "merges.txt": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+    }
+  },
+  "habitat_configs": {
+    "vln_r2r.yaml": "5dcfbb597a969e00b9d7985c9bd872086ebe8b0dc59f24aa2a92eb09ec4eae15",
+    "vln_rxr.yaml": "80d0da567e16e6a09af994bdcf804fa769c6553418b0a90a7f45a8193dad2681"
+  }
+}

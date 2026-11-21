@@ -1,0 +1,10 @@
+GlanceNav
+Copyright 2026 The GlanceNav Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from:
+- SpatialStack, Copyright 2026 SpatialStack Team, Apache License 2.0
+- VLN-CE, Copyright (c) 2020 Jacob Krantz, Erik Wijmans, Arjun Majumdar, Dhruv Batra, Stefan Lee, MIT License
+
+See THIRD_PARTY_NOTICES.md for details.
