@@ -1,4 +1,5 @@
 """Checks that need neither a GPU nor Habitat: ``python -m pytest tests`` in the model environment."""
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -75,6 +76,110 @@ def test_rxr_groups_split_the_agent_episodes():
         ('rxr_rxrce_agent', 'vln_rxr_rxrce_agent.yaml', [fix[0], fix[1]])]
     assert evaluate.plan_groups('rxr', ids, rxrce_fix=False) == [('rxr', 'vln_rxr.yaml', ids)]
     assert evaluate.plan_groups('r2r', ids, rxrce_fix=True) == [('r2r', 'vln_r2r.yaml', ids)]
+
+
+def test_evaluation_modes_select_a_fixed_subset_and_the_full_split(monkeypatch):
+    order = list(map(str, range(239)))
+    monkeypatch.setattr(evaluate, 'canonical_episodes', lambda *_: (order, Path('episodes.json.gz')))
+    args = argparse.Namespace(dataset='r2r', data_root=ROOT, split='val_unseen',
+                              mode='test', episode_list=None, max_episodes=0)
+    sample, _ = evaluate.selected_episodes(args)
+    assert len(sample) == len(set(sample)) == 100
+    chosen = set(sample)
+    assert sample == [episode for episode in order if episode in chosen]
+    assert evaluate.selected_episodes(args)[0] == sample
+    args.dataset = 'rxr'
+    assert evaluate.selected_episodes(args)[0] != sample
+    args.mode = 'full'
+    assert evaluate.selected_episodes(args)[0] == order
+
+
+def test_evaluation_finds_habitat_python_from_the_model_environment(tmp_path, monkeypatch):
+    envs = tmp_path / 'envs'
+    model = envs / 'glancenav/bin/python'
+    habitat = envs / 'glancenav-habitat/bin/python'
+    for python in (model, habitat):
+        python.parent.mkdir(parents=True)
+        python.touch()
+    monkeypatch.setattr(evaluate.sys, 'executable', str(model))
+    monkeypatch.delenv('CONDA_PREFIX', raising=False)
+    assert evaluate.default_python('glancenav-habitat') == str(habitat)
+    assert evaluate.default_python('glancenav') == str(model)
+
+
+def test_evaluation_resumes_saved_shards_after_worker_count_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(evaluate, 'evaluator_command', lambda *args: [])
+    args = argparse.Namespace(out=tmp_path, gpus=[0, 1, 2, 3], workers_per_gpu=1, dataset='r2r')
+    ids = list(map(str, range(21)))
+    groups = evaluate.plan_groups('r2r', ids, rxrce_fix=True)
+    before = evaluate.plan_jobs(args, groups, '')
+    assert len(before) == 4
+    args.gpus = [0, 1]
+    assert evaluate.plan_jobs(args, groups, '') == before
+    with pytest.raises(ValueError, match='different episode plan'):
+        evaluate.plan_jobs(args, evaluate.plan_groups('r2r', ids[:-1], rxrce_fix=True), '')
+
+
+def test_evaluation_scheduler_leaves_partial_final_record_for_worker(tmp_path):
+    journal = tmp_path / 'episodes.jsonl'
+    partial = b'{"episode_id":"1"}\n{"episode'
+    journal.write_bytes(partial)
+    assert evaluate.shard_state(tmp_path, ['1', '2']) == 'pending'
+    assert journal.read_bytes() == partial
+
+
+def test_shared_rgb_matches_base64_byte_for_byte():
+    import mmap
+
+    np = pytest.importorskip('numpy')
+    from qwen_vl.stream.transport import RGB_BYTES, SHAPE, decode_rgb, encode_rgb
+
+    rgb = np.random.default_rng(429).integers(0, 256, SHAPE, dtype=np.uint8)
+    with mmap.mmap(-1, RGB_BYTES) as frame:
+        frame[:] = rgb.tobytes()
+        with decode_rgb({'rgb_shared': True}, frame) as shared, decode_rgb(encode_rgb(rgb)) as base64:
+            assert shared.size == base64.size == (640, 480)
+            assert shared.tobytes() == base64.tobytes() == rgb.tobytes()
+
+
+@pytest.mark.parametrize('length', [1, 4])
+def test_response_recurrence_matches_wy_state(length):
+    torch = pytest.importorskip('torch')
+    from qwen_vl.memory.drift import boundary_scan, response_state
+
+    random = torch.Generator().manual_seed(429)
+    key = torch.nn.functional.normalize(torch.randn(length, 2, 8, generator=random), dim=-1)
+    value = torch.randn(length, 4, 6, generator=random)
+    g = -torch.rand(length, 4, generator=random)
+    beta = torch.rand(length, 4, generator=random)
+    state = torch.randn(4, 8, 6, generator=random)
+    expected, _ = boundary_scan(key, value, g, beta, state, [(0, length)], 2)
+    torch.testing.assert_close(response_state(key, value, g, beta, state, 2), expected)
+
+
+def test_response_cache_fork_isolates_mutable_state_and_reuses_kv():
+    torch = pytest.importorskip('torch')
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from qwen_vl.stream.cache import fork_stream_cache, make_stream_cache_fp32
+
+    config = Qwen3_5TextConfig(num_hidden_layers=2, layer_types=['full_attention', 'linear_attention'])
+    cache = make_stream_cache_fp32(config)
+    kv = torch.randn(1, 2, 4, 8)
+    conv = torch.randn(1, 6, 4)
+    recurrent = torch.randn(1, 2, 8, 8)
+    cache.update(kv, kv, 0)
+    cache.update_conv_state(conv, 1)
+    cache.update_recurrent_state(recurrent, 1)
+    fork = fork_stream_cache(cache)
+    assert fork.layers[0].keys is cache.layers[0].keys
+
+    fork.update(kv, kv, 0)
+    fork.update_conv_state(-conv, 1)
+    fork.update_recurrent_state(-recurrent, 1)
+    torch.testing.assert_close(cache.layers[0].keys, kv)
+    torch.testing.assert_close(cache.layers[1].conv_states, conv)
+    torch.testing.assert_close(cache.layers[1].recurrent_states, recurrent)
+    assert fork.layers[0].keys.shape[-2] == 8
 
 
 def test_failed_episodes_stay_in_the_denominator():

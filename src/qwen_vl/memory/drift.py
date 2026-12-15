@@ -10,15 +10,17 @@ head h and token i, with key-by-value state S:
     delta_i = beta_i * (v_i - S_decay^T k_i)
     S_next  = S_decay + k_i delta_i^T
 
-Each segment (the prefix, every observation block, every complete response)
-is split into blocks of at most 64 tokens from its own start and solved in
-the exact block (WY) form with carried state.  For an observation block the
+The default scan solves each segment in blocks of at most 64 tokens in
+the WY form with carried state. Fast inference uses a fused FP32 recurrence
+for short responses. For an observation block the
 scan records ``||S_after - S_before||_F`` and ``||S_before||_F``; the frame
 priority is their ratio with a per-layer floor on the denominator.
 
 The pass runs under ``torch.no_grad`` and never alters the native forward:
 the decoder layer itself still runs unchanged on the same hidden states.
 """
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 from qwen_vl.memory.contract import SCORE_BLOCK_TOKENS
@@ -52,7 +54,7 @@ def prepare_gdn_inputs(decoder_layer, hidden, conv_tail):
     if hidden.ndim != 2:
         raise ValueError('Expected [tokens, width] hidden state')
     normed = decoder_layer.input_layernorm(hidden[None])[0]
-    mixed = mixer.in_proj_qkv(normed)                              # [T, conv_dim]
+    mixed = mixer.in_proj_qkv(normed)
     b = mixer.in_proj_b(normed)
     a = mixer.in_proj_a(normed)
     window = torch.cat((conv_tail.to(mixed.dtype), mixed), 0)        # causal left context
@@ -79,22 +81,26 @@ def internal_blocks(segments, block=SCORE_BLOCK_TOKENS):
     return result
 
 
-def _tile(key, value, g, beta, blocks, value_per_key):
-    """Padded block tensors for the WY solve."""
-    device, block_len = key.device, SCORE_BLOCK_TOKENS
-    count = len(blocks)
-    index = torch.full((count, block_len), -1, dtype=torch.long)
+@lru_cache(maxsize=32)
+def _block_layout(blocks, length, device):
+    block_len = SCORE_BLOCK_TOKENS
+    index = torch.full((len(blocks), block_len), -1, dtype=torch.long)
     cursor = 0
     for row, (start, end) in enumerate(blocks):
         if start != cursor or not 0 < end - start <= block_len:
             raise ValueError('Internal blocks must tile the super-block')
         index[row, :end - start] = torch.arange(start, end)
         cursor = end
-    if cursor != key.shape[0]:
+    if cursor != length:
         raise ValueError('Internal blocks must cover every token')
     index = index.to(device, non_blocking=True)
-    valid = index.ge(0)
-    flat = index.clamp(min=0)
+    lower = torch.ones(block_len, block_len, dtype=torch.bool, device=device).tril(-1)
+    return index.clamp(min=0), index.ge(0), lower
+
+
+def _tile(key, value, g, beta, blocks, value_per_key):
+    """Padded block tensors for the WY solve."""
+    flat, valid, lower = _block_layout(tuple(blocks), key.shape[0], key.device)
     mask = valid[..., None].to(key.dtype)
     kb = (key[flat].repeat_interleave(value_per_key, dim=2) * mask[..., None])   # [n, L, Hv, Dk]
     vb = value[flat] * mask[..., None]                                          # [n, L, Hv, Dv]
@@ -103,10 +109,9 @@ def _tile(key, value, g, beta, blocks, value_per_key):
     kb, vb = kb.transpose(1, 2), vb.transpose(1, 2)                              # [n, Hv, L, D]
     c = gb.cumsum(1).transpose(1, 2)                                             # [n, Hv, L]
     bb = bb.transpose(1, 2)
-    lower = torch.ones(block_len, block_len, dtype=torch.bool, device=device).tril(-1)
-    exponent = torch.where(lower, c[..., :, None] - c[..., None, :], torch.zeros((), device=device))
-    decay_pairs = torch.where(lower, exponent.exp(), torch.zeros((), device=device))
-    return count, valid, kb, vb, bb, c, decay_pairs
+    exponent = torch.where(lower, c[..., :, None] - c[..., None, :], 0.)
+    decay_pairs = torch.where(lower, exponent.exp(), 0.)
+    return kb, vb, bb, c, decay_pairs
 
 
 @torch.no_grad()
@@ -116,8 +121,9 @@ def boundary_scan(key, value, g, beta, state, blocks, value_per_key, tracked=())
     ``tracked``: inclusive (first_row, last_row) block-row ranges, one per
     observation segment.  Returns (final state, stats [len(tracked), 6]).
     """
-    count, valid, kb, vb, bb, c, decay_pairs = _tile(key, value, g, beta, blocks, value_per_key)
-    device, block_len = key.device, SCORE_BLOCK_TOKENS
+    kb, vb, bb, c, decay_pairs = _tile(key, value, g, beta, blocks, value_per_key)
+    count, block_len = len(blocks), SCORE_BLOCK_TOKENS
+    device = key.device
     system = bb[..., :, None] * decay_pairs * (kb @ kb.transpose(-1, -2))
     system = system + torch.eye(block_len, device=device, dtype=key.dtype)
     rhs = torch.cat((bb[..., None] * vb, (bb * c.exp())[..., None] * kb), -1)
@@ -161,11 +167,31 @@ def boundary_statistics(before, after, write, log_decay):
                         (decay_part * write).sum(), after.norm()))
 
 
-def drift_priority(stats, statistic, floor):
+@torch.no_grad()
+def response_state(key, value, g, beta, state, value_per_key):
+    """Update the FP32 scorer state for a short response with no tracked statistics."""
+    if state.is_cuda:
+        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+
+        _, final_state = fused_recurrent_gated_delta_rule(
+            key[None], key[None], value[None], g=g[None], beta=beta[None],
+            initial_state=state[None], output_final_state=True)
+        return final_state[0]
+
+    keys = key.repeat_interleave(value_per_key, dim=1)
+    for k, v, decay, rate in zip(keys, value, g.exp(), beta, strict=True):
+        state = state * decay[:, None, None]
+        prediction = torch.bmm(k[:, None, :], state).squeeze(1)
+        delta = rate[:, None] * (v - prediction)
+        state = torch.baddbmm(state, k[:, :, None], delta[:, None, :])
+    return state
+
+
+def drift_priority(stats, statistic, floor, *, check_finite=True):
     """S8N frame priority: numerator / max(||S_before||_F, floor), FP32."""
     if stats.ndim != 2 or stats.shape[1] != len(BOUNDARY_FIELDS):
         raise ValueError('Expected [frames, boundary fields] statistics')
-    if not bool(torch.isfinite(stats).all()):
+    if check_finite and not bool(torch.isfinite(stats).all()):
         raise ValueError('Nonfinite drift statistics')
     column = {'net_state_drift': 0, 'transported_write': 1}[statistic]
     if not floor > 0:
@@ -181,7 +207,7 @@ class DriftScorer:
     never reset within an episode.
     """
 
-    def __init__(self, decoder_layer, device):
+    def __init__(self, decoder_layer, device, *, recurrent_response=False):
         mixer = _gdn(decoder_layer)
         self.layer = decoder_layer
         self.value_per_key = mixer.num_v_heads // mixer.num_k_heads
@@ -189,6 +215,7 @@ class DriftScorer:
         self.state = torch.zeros(mixer.num_v_heads, mixer.head_k_dim, mixer.head_v_dim,
                                  device=device, dtype=torch.float32)
         self.pending = []   # prepared response tokens awaiting their closing segment
+        self.recurrent_response = recurrent_response
 
     def _prepare(self, hidden):
         key, value, g, beta, self.conv_tail = prepare_gdn_inputs(self.layer, hidden, self.conv_tail)
@@ -198,6 +225,20 @@ class DriftScorer:
         key, value, g, beta = prepared
         blocks = internal_blocks([(0, length)])
         tracked = [(0, len(blocks) - 1)] if track else []
+        self.state, stats = boundary_scan(key, value, g, beta, self.state, blocks,
+                                          self.value_per_key, tracked=tracked)
+        return stats
+
+    @torch.no_grad()
+    def append_segments(self, hidden, segments):
+        """Scan complete prefix/observation/response segments in one bounded batch."""
+        blocks, tracked = [], []
+        for start, end, observation in segments:
+            first = len(blocks)
+            blocks.extend(internal_blocks([(start, end)]))
+            if observation:
+                tracked.append((first, len(blocks) - 1))
+        key, value, g, beta = self._prepare(hidden)
         self.state, stats = boundary_scan(key, value, g, beta, self.state, blocks,
                                           self.value_per_key, tracked=tracked)
         return stats
@@ -217,10 +258,15 @@ class DriftScorer:
             return stats if kind == 'observation' else None
         if kind not in ('response_token', 'response_close'):
             raise ValueError(f'Unknown score segment kind {kind!r}')
-        self.pending.append(prepared)
         if kind == 'response_token':
+            self.pending.append(prepared)
             return None
-        joined = [torch.cat(parts, 0) for parts in zip(*self.pending)]
+        joined = ([torch.cat(parts, 0) for parts in zip(*self.pending, prepared)]
+                  if self.pending else prepared)
         self.pending = []
-        self._scan(joined, joined[0].shape[0], False)
+        length = joined[0].shape[0]
+        if self.recurrent_response and length <= 4:
+            self.state = response_state(*joined, self.state, self.value_per_key)
+        else:
+            self._scan(joined, length, False)
         return None

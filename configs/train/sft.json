@@ -1,0 +1,40 @@
+{
+  "model": {
+    "backbone": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "output_mode": "qwen_text"
+  },
+  "observations": {
+    "max_prefix_tokens": 2048,
+    "max_step_group_tokens": 384
+  },
+  "runtime": {
+    "text_attention": "glancenav_step_attention",
+    "vision_attention": "flash_attention_2",
+    "vision_microbatch_images": 1,
+    "max_logical_context_tokens": 194048
+  },
+  "memory": {
+    "mode": "episodic_window_gdn_sweep_v1",
+    "recent_groups_including_current": 4,
+    "episodic_budget_tokens": 1200,
+    "selection_unit": "frame300",
+    "score_id": "S8N",
+    "head_reduction": "full_state_frobenius",
+    "scorer_backend": "fp32_torch_wy_block64_boundary_v1",
+    "score_segmentation": "prefix_obs_response_block64_v1",
+    "selector_seed": 429,
+    "evict_before_new_step": true,
+    "kv_guard_tokens": 4784,
+    "priority_timing": "birth_fixed",
+    "score_dtype": "float32",
+    "key_normalization": "native_additive_eps_1e-6",
+    "cosine_epsilon": 1e-06,
+    "zero_value_threshold": 1e-06,
+    "state_layout": "value_heads_key_by_value",
+    "attention_backend": "episodic_fa2_varlen_gather_fp32acc_v1",
+    "logical_position_policy": "preserve",
+    "candidate_policy": "resident_plus_newly_eligible",
+    "tie_break": "priority_desc_original_id_asc"
+  }
+}

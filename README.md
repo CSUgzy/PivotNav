@@ -132,7 +132,9 @@ python scripts/check_data.py
 
 ## Evaluation
 
-Run `scripts/evaluate.py` with the Python of the Habitat environment:
+Run `scripts/evaluate.py` from either GlanceNav Conda environment. The launcher finds the sibling
+`glancenav-habitat` and `glancenav` interpreters. Use `--habitat-python` and `--model-python` when they
+are installed in different locations.
 
 ```bash
 conda activate glancenav-habitat
@@ -145,6 +147,16 @@ python scripts/evaluate.py --checkpoint checkpoints/GlanceNav/stage3_rl --datase
 
 # full RxR-CE val-unseen
 python scripts/evaluate.py --checkpoint checkpoints/GlanceNav/stage3_rl --dataset rxr --gpus 0,1,2,3 --workers-per-gpu 4
+```
+
+Use `--mode test` for a fixed sample of 100 episodes per dataset and `--mode full` for the entire split.
+With `--dataset both`, one command evaluates both datasets and writes `summary.json` alongside
+`r2r/merged/` and `rxr/merged/`. On the default `val_unseen` split, full mode evaluates 1,839 R2R-CE episodes
+and 3,669 English guide RxR-CE episodes. Give each run its own `--out` directory.
+
+```bash
+python scripts/evaluate.py --checkpoint results/sft/stage1_joint/checkpoint --dataset both --mode test --gpus 0,1,2,3 --habitat-renderer mesa --out results/sft/stage1_joint/habitat_test100
+python scripts/evaluate.py --checkpoint results/sft/stage1_joint/checkpoint --dataset both --mode full --gpus 0,1,2,3 --habitat-renderer mesa --out results/sft/stage1_joint/habitat_full
 ```
 
 `--checkpoint` is a GlanceNav model directory. The model process runs with the Python of the `glancenav` Conda
@@ -163,11 +175,19 @@ results/stage3_rl/r2r_val_unseen/
 - **`evaluation_contract.json`** records the SHA256 of the checkpoint, base model, episodes, Habitat
   configuration and evaluation source, so results from different machines can be compared.
 - **Resuming.** Rerun the same command to resume an interrupted evaluation. Finished episodes are kept, and
-  completed shards are skipped.
+  completed shards are skipped. Rerunning with a different worker count schedules the saved shards on the new workers.
 - **Crashes.** A shard whose model process crashes (for example, out of host memory) is restarted up to
   `--max-retries` times.
 - **Throughput.** On an RTX PRO 6000 Blackwell, one worker takes about 30 s per R2R-CE episode and 40 s per RxR-CE
-  episode for Stage 3. Several workers per GPU raise throughput as long as GPU memory allows.
+  episode for Stage 3. The launcher defaults to four workers per GPU and four concurrent model loads.
+  Multi-worker launches default to two OpenMP and two Mesa threads per worker, with overrides via
+  `OMP_NUM_THREADS` and `LP_NUM_THREADS`. Full runs use two contiguous shards per worker slot for dynamic scheduling.
+- **RGB transport.** The launcher passes frames through a shared memory map by default. Use `--rgb-transport base64`
+  for the original transport. RxR records the trajectory during simulation and computes nDTW when read.
+- **Inference.** The launcher defaults to exact inference. `--fast-inference` enables batched action verification and writeback, fused recurrent kernels
+  for short responses, and fused causal convolution when `causal-conv1d` is available. The model server also searches
+  `<model-python-prefix>/opt/causal-conv1d` for an isolated installation. Batched execution can change FP32
+  drift scores and selected frames through numerical rounding. Give runs with this flag their own `--out` directory.
 
 **Protocol.** 640×480 RGB observations with a 79° horizontal field of view, a 0.25 m forward step, 15° turns, at most
 500 actions per episode, success within 3 m of the goal, greedy decoding and seed 42. The model receives only the

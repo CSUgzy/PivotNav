@@ -13,6 +13,7 @@ frames by fixed priority (descending, ties to the older frame); every
 retained frame keeps all of its 300 original rows.
 """
 from collections import deque
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import numpy as np
@@ -58,7 +59,7 @@ class RunningTopFrames:
         self.sources = np.repeat(self.frame_sources, width)
         self.priorities = np.repeat(self.frame_priorities, width)
 
-    def admit(self, ids, priority, source):
+    def admit(self, ids, priority, source, *, scores=None):
         ids = np.asarray(ids, dtype=np.int64).reshape(-1)
         if ids.size != self.tokens_per_frame or not np.array_equal(
                 ids, ids[0] + np.arange(self.tokens_per_frame)):
@@ -70,7 +71,7 @@ class RunningTopFrames:
         starts = np.append(self.frame_starts, ids[0])
         sources = np.append(self.frame_sources, np.int64(source))
         priorities = np.append(self.frame_priorities, _frame_priority(priority))
-        order = admission_order(priorities, sources)       # priority desc, source asc
+        order = admission_order(priorities if scores is None else scores, sources)
         keep = np.sort(order[:self.frames])               # chronological == original-ID order
         self.frame_starts, self.frame_sources = starts[keep], sources[keep]
         self.frame_priorities = priorities[keep]
@@ -90,17 +91,48 @@ class _Group:
 class MemoryState:
     """Session-owned memory metadata for one streaming episode."""
 
-    def __init__(self, spec, model, device):
+    def __init__(self, spec, model, device, *, fast=False):
         self.spec = spec
+        self.fast = fast
         layers = model.backbone.model.language_model.layers
         self.attention_layers = spec.attention_layers
-        self.scorers = {gdn: DriftScorer(layers[gdn], device) for gdn, _ in spec.scoring_pairs}
+        self.scorers = {gdn: DriftScorer(layers[gdn], device, recurrent_response=fast)
+                        for gdn, _ in spec.scoring_pairs}
         self.running = {layer: RunningTopFrames(spec.frame_budget) for layer in self.attention_layers}
         self.resident = {layer: np.empty(0, np.int64) for layer in self.attention_layers}
         self.groups = deque()
         self.prefix_length = None
         self.segment_kind = None
         self.promotions = []
+        self.pending_scores = {}
+        self.query = None
+
+    def clone(self):
+        result = copy(self)
+        result.scorers = {}
+        for key, scorer in self.scorers.items():
+            cloned = copy(scorer)
+            cloned.conv_tail = scorer.conv_tail.clone()
+            cloned.state = scorer.state.clone()
+            cloned.pending = deepcopy(scorer.pending)
+            result.scorers[key] = cloned
+        result.running = deepcopy(self.running)
+        result.resident = {key: ids.copy() for key, ids in self.resident.items()}
+        result.groups = deepcopy(self.groups)
+        result.promotions = deepcopy(self.promotions)
+        result.pending_scores = deepcopy(self.pending_scores)
+        if self.query is not None:
+            result.query = self.query.clone()
+        return result
+
+    def fork_response(self):
+        """Share observation metadata and fork the mutable response state."""
+        result = copy(self)
+        result.scorers = {key: copy(scorer) for key, scorer in self.scorers.items()}
+        for scorer in result.scorers.values():
+            scorer.pending = scorer.pending.copy()
+        result.resident = self.resident.copy()
+        return result
 
     # ---- score routing (called from the text forward) -------------------
     def score_append(self, gdn_layer, attention_layer, hidden):
@@ -108,12 +140,17 @@ class MemoryState:
         if self.segment_kind != 'observation':
             return
         group = self.groups[-1]
-        if attention_layer in group.scores:
+        if attention_layer in group.scores or attention_layer in self.pending_scores:
             raise RuntimeError('Source scores are written exactly once')
-        priority = drift_priority(stats, self.spec.statistic, self.spec.floor(gdn_layer))
+        deferred = self.fast
+        priority = drift_priority(stats, self.spec.statistic, self.spec.floor(gdn_layer),
+                                  check_finite=not deferred)
         if priority.numel() != 1:
             raise ValueError('One drift priority per observation')
-        group.scores[attention_layer] = np.float64(float(priority.cpu()[0]))
+        if deferred:
+            self.pending_scores[attention_layer] = (priority[0], torch.isfinite(stats).all())
+        else:
+            group.scores[attention_layer] = np.float64(float(priority.cpu()[0]))
 
     def begin_append(self, kind, logical_start, length):
         if kind not in ('prefix', 'observation', 'response_token', 'response_close'):
@@ -123,6 +160,13 @@ class MemoryState:
 
     def end_append(self, cache):
         start, length = self._pending
+        if self.pending_scores:
+            scores, finite = map(torch.stack, zip(*self.pending_scores.values()))
+            values = torch.cat((scores, finite.all().reshape(1))).tolist()
+            if not values[-1]:
+                raise ValueError('Nonfinite drift statistics')
+            self.groups[-1].scores.update(zip(self.pending_scores, map(np.float64, values[:-1])))
+            self.pending_scores.clear()
         for layer in self.attention_layers:
             self.resident[layer] = np.concatenate(
                 (self.resident[layer], np.arange(start, start + length, dtype=np.int64)))
@@ -155,7 +199,15 @@ class MemoryState:
             visual = np.arange(group.visual_start, group.visual_start + VISUAL_TOKENS_PER_GROUP,
                                dtype=np.int64)
             for layer in self.attention_layers:
-                self.running[layer].admit(visual, group.scores[layer], group.step_id)
+                bank, priority = self.running[layer], group.scores[layer]
+                if self.query is None:
+                    bank.admit(visual, priority, group.step_id)
+                else:
+                    candidates = [*map(int, bank.frame_sources), group.step_id]
+                    scores = (self.query.scores(layer, bank, group.step_id, priority)
+                              if len(candidates) > bank.frames else None)
+                    bank.admit(visual, priority, group.step_id, scores=scores)
+                    self.query.prune(layer, candidates, bank.frame_sources)
             self.groups.popleft()
         if not expired:
             return

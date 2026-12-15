@@ -24,6 +24,12 @@ def parse_action(text):
     return ACTIONS.index(text)
 
 
+def invalid_policy_response(error):
+    return any(reason in str(error) for reason in (
+        "Invalid navigation response", "Forbidden structural token", "Response limit reached",
+    ))
+
+
 def action_result(class_id, **metadata):
     if class_id not in range(4):
         raise ValueError(f"Invalid class: {class_id}")

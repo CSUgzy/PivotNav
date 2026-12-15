@@ -1,17 +1,38 @@
-"""Single-session JSON-lines model subprocess; RGB transport is lossless raw bytes or PNG."""
+"""Single-session JSON-lines model subprocess with lossless RGB transport."""
 import argparse
 import contextlib
 import json
+import mmap
 import os
+from pathlib import Path
 import sys
-from qwen_vl.stream.transport import decode_rgb
+from qwen_vl.stream.transport import RGB_BYTES, decode_rgb
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--model-path")
+    p.add_argument("--rgb-fd", type=int)
+    p.add_argument("--fast-inference", action="store_true")
+    p.add_argument("--frame-selector", choices=("checkpoint", "s8n", "query", "shuffled"), default="checkpoint")
+    p.add_argument("--report-frames", action="store_true")
     args = p.parse_args()
+    with contextlib.ExitStack() as resources:
+        shared_rgb = None
+        if args.rgb_fd is not None:
+            try:
+                shared_rgb = resources.enter_context(mmap.mmap(args.rgb_fd, RGB_BYTES, access=mmap.ACCESS_READ))
+            finally:
+                os.close(args.rgb_fd)
+        serve(args, shared_rgb)
+
+
+def serve(args, shared_rgb):
+    if args.fast_inference:
+        extension = Path(sys.prefix) / "opt" / "causal-conv1d"
+        if extension.is_dir():
+            sys.path.insert(0, str(extension))
     protocol_stdout = sys.stdout
     # Library progress/diagnostics must never corrupt the protocol stream.
     with contextlib.redirect_stdout(sys.stderr):
@@ -20,7 +41,8 @@ def main():
         import torch
 
         model, serializer = load_checkpoint(args.checkpoint, args.model_path)
-        session = StreamSession(model, serializer)
+        session = StreamSession(model, serializer, fast=args.fast_inference,
+                                frame_selector=args.frame_selector, report_frames=args.report_frames)
     import platform
     import transformers
     import importlib.metadata
@@ -38,6 +60,14 @@ def main():
     # Record the exact checkpoint policy and memory contract in every journal.
     runtime.update(serializer=serializer.metadata()["serializer"],
                    episodic=model.memory_spec.to_dict())
+    if session.frame_selection["gamma"] or args.frame_selector != "checkpoint" or args.report_frames:
+        runtime["frame_selection"] = session.frame_selection
+    if args.fast_inference:
+        from transformers.models.qwen3_5 import modeling_qwen3_5
+
+        fused_conv = modeling_qwen3_5.causal_conv1d_fn is not None
+        runtime.update(fast_inference=True,
+                       causal_conv1d=importlib.metadata.version("causal-conv1d") if fused_conv else None)
     protocol_stdout.write(json.dumps(runtime) + "\n")
     protocol_stdout.flush()
     for line in sys.stdin:
@@ -48,11 +78,29 @@ def main():
                     torch.cuda.reset_peak_memory_stats()
                     session.reset(request["episode_uid"], request["instruction"])
                     response = {"status": "ok"}
-                elif request["operation"] == "observe":
-                    with decode_rgb(request) as rgb:
-                        response = session.observe(
-                            request["episode_uid"], request["step_id"], rgb
-                        )
+                elif request["operation"] in ("snapshot", "restore"):
+                    uid, name = request["episode_uid"], request["name"]
+                    if request["operation"] == "snapshot":
+                        session.snapshot(uid, name)
+                    else:
+                        session.restore(uid, request["step_id"], name)
+                    response = {"status": "ok"}
+                elif request["operation"] in ("observe", "advance", "probe", "dagger_step"):
+                    uid, step = request["episode_uid"], request["step_id"]
+                    note = request.get("note")
+                    with decode_rgb(request, shared_rgb) as rgb:
+                        if request["operation"] == "advance":
+                            response = session.advance(uid, step, rgb, request["executed_action"], note=note)
+                        elif request["operation"] == "dagger_step":
+                            response = session.dagger_step(uid, step, rgb, request["expert_action"],
+                                                           request["takeover_active"])
+                        elif request["operation"] == "probe":
+                            response = session.probe(uid, step, rgb, note=note,
+                                                     include_logits=request.get("include_logits", False),
+                                                     include_greedy=request.get("include_greedy", False))
+                            response["status"] = "ok"
+                        else:
+                            response = session.observe(uid, step, rgb, note=note)
                         response = {
                             **response,
                             "peak_allocated_gib": torch.cuda.max_memory_allocated()

@@ -52,7 +52,8 @@ REQUIRED_KEYS = frozenset((
     'mode', 'recent_groups_including_current', 'episodic_budget_tokens', 'selection_unit',
     'score_id', 'head_reduction', 'scorer_backend', 'score_segmentation', 'selector_seed',
     'evict_before_new_step', 'kv_guard_tokens', *FIXED))
-OPTIONAL_KEYS = frozenset(('artifacts',))
+OPTIONAL_KEYS = frozenset(('artifacts', 'frame_selection'))
+QUERY_GAMMA = 1.5
 CONFIG_SECTIONS = frozenset(('model', 'observations', 'generation', 'training', 'runtime', 'memory'))
 MODEL_KEYS = frozenset(('backbone', 'revision', 'output_mode'))
 
@@ -164,6 +165,8 @@ def _parse_floor(raw, gdn_layers):
 def parse_memory_spec(config, text_config=None):
     """Strict parser for the released GlanceNav memory configuration."""
     memory = config.get('memory', {})
+    if 'frame_selection' in memory and memory['frame_selection'] != {'mode': 'query', 'gamma': QUERY_GAMMA}:
+        raise ValueError('Unsupported checkpoint frame selection')
     if memory.get('mode') != MEMORY_MODE:
         raise ValueError(f'Unsupported memory mode {memory.get("mode")!r}; '
                          f'released checkpoints use {MEMORY_MODE!r}')

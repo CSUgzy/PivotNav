@@ -252,21 +252,24 @@ class NDTW(Measure):
     def reset_metric(self, *args: Any, episode, **kwargs: Any):
         self.locations = []
         self.gt_locations = self.gt_json[str(episode.episode_id)]["locations"]
+        self._metric = None
         self.update_metric()
 
     def update_metric(self, *args: Any, **kwargs: Any):
         current_position = self._sim.get_agent_state().position.tolist()
         if not self.locations or current_position != self.locations[-1]:
             self.locations.append(current_position)
-        
-        dtw_distance = self.dtw_func(
-            self.locations, self.gt_locations, dist=euclidean_distance
-        )[0]
-        nDTW = np.exp(
-            -dtw_distance
-            / (len(self.gt_locations) * self._config.success_distance)
-        )
-        self._metric = nDTW
+            self._metric = None
+
+    def get_metric(self):
+        if self._metric is None:
+            dtw_distance = self.dtw_func(
+                self.locations, self.gt_locations, dist=euclidean_distance
+            )[0]
+            self._metric = np.exp(
+                -dtw_distance / (len(self.gt_locations) * self._config.success_distance)
+            )
+        return self._metric
 
 
 @dataclass

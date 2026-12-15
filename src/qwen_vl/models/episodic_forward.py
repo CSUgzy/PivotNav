@@ -12,6 +12,7 @@ old K/V rows stay resident (``memory/state.py``).
 """
 import hashlib
 import inspect
+from qwen_vl.memory.query import decoder_with_frame_keys
 from transformers.masking_utils import create_causal_mask
 from transformers.models.qwen3_5 import modeling_qwen3_5 as native
 
@@ -52,12 +53,13 @@ def episodic_text_forward(text_model, inputs_embeds, position_ids, spec, *, past
     position_embeddings = text_model.rotary_emb(hidden, mrope_position_ids)
 
     scorer_layers = {gdn: attention for gdn, attention in spec.scoring_pairs}
+    short_response = (memory.fast and memory.segment_kind == 'response_close'
+                      and inputs_embeds.is_cuda and 1 < inputs_embeds.shape[1] <= 4)
     for index, decoder_layer in enumerate(text_model.layers[:config.num_hidden_layers]):
         kind = config.layer_types[index]
         if index in scorer_layers:
             memory.score_append(index, scorer_layers[index], hidden.detach()[0])
-        hidden = decoder_layer(
-            hidden,
+        layer_kwargs = dict(
             position_embeddings=position_embeddings,
             attention_mask=linear_mask if kind == 'linear_attention' else causal_mask,
             position_ids=text_position_ids,
@@ -65,4 +67,22 @@ def episodic_text_forward(text_model, inputs_embeds, position_ids, spec, *, past
             use_cache=True,
             stream_append=True,
         )
+        if short_response and kind == 'linear_attention' and native.fused_recurrent_gated_delta_rule is not None:
+            mixer = decoder_layer.linear_attn
+            chunk = mixer.chunk_gated_delta_rule
+            mixer.chunk_gated_delta_rule = native.fused_recurrent_gated_delta_rule
+            try:
+                hidden = decoder_layer(hidden, **layer_kwargs)
+            finally:
+                mixer.chunk_gated_delta_rule = chunk
+        elif (kind == 'full_attention' and memory.query is not None
+              and memory.segment_kind in ('prefix', 'observation')):
+            group = memory.groups[-1] if memory.segment_kind == 'observation' else None
+
+            def record(module, query, key, pre_rotary):
+                memory.query.record(module, query, key, pre_rotary, memory.segment_kind, group)
+
+            hidden = decoder_with_frame_keys(decoder_layer, hidden, callback=record, **layer_kwargs)
+        else:
+            hidden = decoder_layer(hidden, **layer_kwargs)
     return text_model.norm(hidden)

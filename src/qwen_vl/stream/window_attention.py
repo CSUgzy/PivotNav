@@ -1,4 +1,4 @@
-"""FlashAttention for cached streaming appends to the memory-managed K/V cache.
+"""Attention dispatch for the memory-managed streaming cache and SFT.
 
 The session evicts expired rows before every new step, so each append attends
 causally to every resident key (bottom-right causal alignment).
@@ -27,10 +27,23 @@ def step_flash_attention(
     scaling=None,
     dropout=0.0,
     stream_append=False,
+    sft_windows=None,
+    sft_backend=None,
+    sft_deterministic=True,
+    frame_keys=None,
     **kwargs
 ):
     if attention_mask is not None or query.shape[0] != 1 or dropout:
-        raise ValueError("Streaming attention requires unpadded batch 1 and dropout=0")
+        raise ValueError("Episodic attention requires unpadded batch 1 and dropout=0")
+    if frame_keys is not None:
+        dynamic_windows = frame_keys(module, query, key)
+        if not stream_append:
+            sft_windows = dynamic_windows
+    if sft_windows is not None and not stream_append:
+        from qwen_vl.training.forward import sft_attention
+
+        return sft_attention(query, key, value, scaling, sft_windows, sft_backend,
+                             sft_deterministic), None
     if not stream_append:
         raise ValueError("This release implements cached streaming appends only")
     return _flash(query, key, value, scaling), None

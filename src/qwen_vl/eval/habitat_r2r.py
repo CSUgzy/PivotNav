@@ -5,21 +5,24 @@ separate model process (``qwen_vl.stream.server``) that keeps the streaming memo
 episode at a time. Failed episodes stay in the SR/SPL denominator.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import math
+import mmap
 import numbers
 import os
 from pathlib import Path
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 
 import numpy as np
 from qwen_vl.contracts import ACTIONS, HABITAT_IDS
 from qwen_vl.eval.metrics import summarize
-from qwen_vl.stream.transport import encode_rgb
+from qwen_vl.stream.transport import RGB_BYTES, SHAPE, encode_rgb, rgb_array
 
 
 class ModelProcessError(RuntimeError):
@@ -27,15 +30,35 @@ class ModelProcessError(RuntimeError):
 
 
 class ModelProcess:
-    def __init__(self, python, checkpoint, model_path=None, timeout=600, startup_timeout=None):
+    def __init__(self, python, checkpoint, model_path=None, timeout=600, startup_timeout=None,
+                 *, shared_rgb=False, fast_inference=False, frame_selector="checkpoint", report_frames=False):
         startup_timeout = timeout if startup_timeout is None else startup_timeout
         if not all(math.isfinite(value) and value > 0 for value in (timeout, startup_timeout)):
             raise ValueError('Model timeouts must be finite and positive')
         cmd = [python, '-u', '-m', 'qwen_vl.stream.server', '--checkpoint', str(checkpoint)]
         if model_path:
             cmd.extend(['--model-path', str(model_path)])
-        self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        text=True, bufsize=1)
+        if fast_inference:
+            cmd.append('--fast-inference')
+        if frame_selector != 'checkpoint':
+            cmd += ['--frame-selector', frame_selector]
+        if report_frames:
+            cmd.append('--report-frames')
+        self.rgb_buffer = None
+        with tempfile.TemporaryFile(dir='/dev/shm') if shared_rgb else contextlib.nullcontext() as frame:
+            descriptors = ()
+            if frame is not None:
+                frame.truncate(RGB_BYTES)
+                self.rgb_buffer = mmap.mmap(frame.fileno(), RGB_BYTES)
+                descriptors = (frame.fileno(),)
+                cmd += ['--rgb-fd', str(frame.fileno())]
+            try:
+                self.process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                text=True, bufsize=1, pass_fds=descriptors)
+            except BaseException:
+                if self.rgb_buffer is not None:
+                    self.rgb_buffer.close()
+                raise
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
         self.timeout = startup_timeout
@@ -75,8 +98,32 @@ class ModelProcess:
     def reset(self, uid, instruction):
         return self.call(operation='reset', episode_uid=uid, instruction=instruction)
 
-    def observe(self, uid, step, rgb):
-        return self.call(operation='observe', episode_uid=uid, step_id=step, **encode_rgb(rgb))
+    def frame(self, rgb):
+        if self.rgb_buffer is None:
+            return encode_rgb(rgb)
+        np.copyto(np.ndarray(SHAPE, dtype=np.uint8, buffer=self.rgb_buffer), rgb_array(rgb))
+        return {'rgb_shared': True}
+
+    def observe(self, uid, step, rgb, *, note=None):
+        return self.call(operation='observe', episode_uid=uid, step_id=step, note=note, **self.frame(rgb))
+
+    def advance(self, uid, step, rgb, action, *, note=None):
+        return self.call(operation='advance', episode_uid=uid, step_id=step,
+                         executed_action=action, note=note, **self.frame(rgb))
+
+    def dagger_step(self, uid, step, rgb, expert_action, takeover_active):
+        return self.call(operation='dagger_step', episode_uid=uid, step_id=step,
+                         expert_action=expert_action, takeover_active=takeover_active, **self.frame(rgb))
+
+    def snapshot(self, uid, name):
+        return self.call(operation='snapshot', episode_uid=uid, name=name)
+
+    def restore(self, uid, step, name):
+        return self.call(operation='restore', episode_uid=uid, step_id=step, name=name)
+
+    def probe(self, uid, step, rgb, *, note=None, include_logits=False, include_greedy=False):
+        return self.call(operation='probe', episode_uid=uid, step_id=step, note=note,
+                         include_logits=include_logits, include_greedy=include_greedy, **self.frame(rgb))
 
     def close(self):
         self.selector.close()
@@ -89,6 +136,8 @@ class ModelProcess:
                 self.process.wait()
         self.process.stdin.close()
         self.process.stdout.close()
+        if self.rgb_buffer is not None:
+            self.rgb_buffer.close()
 
 
 def sha256(path):
@@ -180,6 +229,14 @@ def scalar_metrics(env):
             if isinstance(value, numbers.Real) and math.isfinite(float(value))}
 
 
+def goal_distance(env):
+    measure = env.task.measurements.measures.get('distance_to_goal')
+    distance = measure.get_metric() if measure is not None else None
+    if isinstance(distance, numbers.Real) and math.isfinite(distance):
+        return float(distance)
+    return None
+
+
 def validate_prediction(prediction):
     """Reject a protocol response whose class, label, and Habitat ID disagree."""
     cls = prediction.get('class_id')
@@ -192,7 +249,7 @@ def validate_prediction(prediction):
     return HABITAT_IDS[cls]
 
 
-def rollout_episode(env, model, episode, split, max_steps=500):
+def rollout_episode(env, model, episode, split, max_steps=500, recorder=None):
     uid = f'{split}:{episode.scene_id}:{episode.episode_id}'
     record = dict(episode_id=str(episode.episode_id), scene_id=episode.scene_id,
                   episode_uid=uid, instruction=episode.instruction.instruction_text.strip(),
@@ -205,9 +262,11 @@ def rollout_episode(env, model, episode, split, max_steps=500):
         observation = env.reset()
         reset_ok = True
         positions.append([float(x) for x in env.sim.get_agent_state().position])
-        initial = scalar_metrics(env)
-        if 'distance_to_goal' in initial:
-            distances.append(initial['distance_to_goal'])
+        distance = goal_distance(env)
+        if recorder:
+            recorder.capture(observation['rgb'], env, scalar_metrics(env))
+        if distance is not None:
+            distances.append(distance)
         model.reset(uid, record['instruction'])
         for step in range(max_steps):
             tick = time.perf_counter()
@@ -225,9 +284,11 @@ def rollout_episode(env, model, episode, split, max_steps=500):
                           environment_seconds=time.perf_counter()-tick)
             record['actions'].append(action)
             positions.append([float(x) for x in env.sim.get_agent_state().position])
-            current = scalar_metrics(env)
-            if 'distance_to_goal' in current:
-                distances.append(current['distance_to_goal'])
+            distance = goal_distance(env)
+            if recorder:
+                recorder.advance(action, observation['rgb'], env, scalar_metrics(env))
+            if distance is not None:
+                distances.append(distance)
             if env.episode_over:
                 break
     except Exception as exc:
@@ -267,16 +328,32 @@ def main():
     p.add_argument('--simulator-source')
     p.add_argument('--dataset-kind', choices=('r2r', 'rxr'), default='r2r')
     p.add_argument('--ground-truth-path', help='RxR guide GT path, optionally with {split}/{role}')
-    p.add_argument('--split', default='val_unseen', choices=['val_seen', 'val_unseen'])
+    p.add_argument('--split', default='val_unseen', choices=['val_seen', 'val_unseen', 'train'])
     p.add_argument('--episode-list', help='Optional JSON list of official episode ID strings')
     p.add_argument('--max-episodes', type=int, default=0, help='0 evaluates the full split')
+    p.add_argument('--max-steps', type=int, default=500, help='Rollout action cap per episode (1–500)')
     p.add_argument('--gpu', type=int, default=0, help='Habitat physical GPU ID')
+    p.add_argument('--habitat-renderer', choices=('default', 'mesa'), default='default',
+                   help='Select Mesa software rendering or the standard Habitat EGL device')
+    p.add_argument('--record-video', action='store_true', help='Record first-person RGB and step diagnostics')
+    p.add_argument('--rgb-transport', choices=('shared', 'base64'), default='base64')
+    p.add_argument('--fast-inference', action='store_true')
+    p.add_argument('--frame-selector', choices=('checkpoint', 's8n', 'query', 'shuffled'), default='checkpoint')
+    p.add_argument('--report-frames', action='store_true')
     p.add_argument('--out', required=True)
     args = p.parse_args()
     if args.max_episodes < 0:
         p.error('--max-episodes must be nonnegative')
+    if not 1 <= args.max_steps <= 500:
+        p.error('--max-steps must be between 1 and 500')
     if args.model_startup_timeout <= 0:
         p.error('--model-startup-timeout must be positive')
+    if args.habitat_renderer == 'mesa':
+        mesa_icd = Path('/usr/share/glvnd/egl_vendor.d/50_mesa.json')
+        if not mesa_icd.is_file():
+            p.error(f'Mesa EGL vendor file not found: {mesa_icd}')
+        os.environ.update(__EGL_VENDOR_LIBRARY_FILENAMES=str(mesa_icd), LIBGL_ALWAYS_SOFTWARE='1')
+        os.environ.setdefault('LP_NUM_THREADS', '4')
     if args.simulator_source:
         sys.path.append(args.simulator_source)
     if args.dataset_kind == 'rxr':
@@ -298,7 +375,9 @@ def main():
         config.habitat.dataset.scenes_dir = str(Path(args.scenes_dir).resolve())
         config.habitat.dataset.data_path = args.data_path
         config.habitat.seed = 42
-        config.habitat.simulator.habitat_sim_v0.gpu_device_id = args.gpu
+        config.habitat.simulator.habitat_sim_v0.gpu_device_id = (
+            -1 if args.habitat_renderer == 'mesa' else args.gpu
+        )
         config.habitat.environment.iterator_options.shuffle = False
     sim = config.habitat.simulator
     camera = sim.agents.main_agent.sim_sensors.rgb_sensor
@@ -337,16 +416,29 @@ def main():
                     source_sha256={str(f.relative_to(sources)): sha256(f) for f in sorted(sources.rglob('*.py'))},
                     base_assets_sha256=base_asset_hashes(args.model_path),
                     simulator_version=getattr(habitat, '__version__', 'unknown'),
+                    habitat_renderer=args.habitat_renderer,
                     split=args.split, episode_ids=wanted, seed=42,
                     scenes_dir=str(Path(args.scenes_dir).resolve()),
                     model_python=str(Path(args.model_python).resolve()),
                     model_path=str(Path(args.model_path).resolve()) if args.model_path else None,
-                    protocol='R2R-VLNCE-0.2.4', max_steps=500,
-                    failure_policy='zero_sr_spl_keep_partial_metrics', transport='raw_rgb_base64',
+                    protocol='R2R-VLNCE-0.2.4', max_steps=args.max_steps,
+                    failure_policy='zero_sr_spl_keep_partial_metrics',
+                    transport={'shared': 'shared_rgb_mmap', 'base64': 'raw_rgb_base64'}[args.rgb_transport],
                     model_startup_timeout_seconds=args.model_startup_timeout,
                     model_request_timeout_seconds=600)
     if args.dataset_kind == 'rxr':
         contract['ground_truth_sha256'] = sha256(resolve_dataset_path(args.ground_truth_path, args.split))
+        contract['rxr_measures_sha256'] = sha256(measures.__file__)
+    if args.fast_inference:
+        contract['fast_inference'] = True
+    if args.frame_selector != 'checkpoint':
+        contract['frame_selector'] = args.frame_selector
+    if args.report_frames:
+        contract['report_frames'] = True
+    if args.record_video:
+        from qwen_vl.eval.video import EpisodeVideo
+
+        contract['video_fps'] = EpisodeVideo.FPS
     contract_file = out / 'evaluation_contract.json'
     journal = out / 'episodes.jsonl'
     if contract_file.exists():
@@ -368,8 +460,12 @@ def main():
         return
     pending = [ep for ep in dataset.episodes if str(ep.episode_id) not in done]
     dataset.episodes = pending
+    print(f'Loading model {checkpoint} for {len(pending)}/{len(wanted)} episodes '
+          f'(action cap {args.max_steps}, renderer {args.habitat_renderer})', flush=True)
     model = ModelProcess(args.model_python, args.checkpoint, args.model_path,
-                         startup_timeout=args.model_startup_timeout)
+                         startup_timeout=args.model_startup_timeout, shared_rgb=args.rgb_transport == 'shared',
+                         fast_inference=args.fast_inference, frame_selector=args.frame_selector,
+                         report_frames=args.report_frames)
     try:
         runtime_file = out / 'runtime.json'
         if runtime_file.exists() and json.loads(runtime_file.read_text()) != model.runtime:
@@ -377,7 +473,12 @@ def main():
         atomic_json(runtime_file, model.runtime)
         with habitat.Env(config=config, dataset=dataset) as env:
             for ep in pending:
-                row = rollout_episode(env, model, ep, args.split)
+                if args.record_video:
+                    with EpisodeVideo(out / 'videos', args.dataset_kind, ep) as recorder:
+                        row = rollout_episode(env, model, ep, args.split, max_steps=args.max_steps, recorder=recorder)
+                        row['video'] = recorder.finish(row)
+                else:
+                    row = rollout_episode(env, model, ep, args.split, max_steps=args.max_steps)
                 records.append(row)
                 with journal.open('a') as handle:
                     handle.write(json.dumps(row, allow_nan=False)+'\n')
@@ -386,7 +487,9 @@ def main():
                 save_summary()
                 print(json.dumps(dict(checkpoint=checkpoint.name, completed=len(records), total=len(wanted),
                                       episode=ep.episode_id, failed=row['failed'], steps=len(row['actions']),
-                                      success=row['metrics'].get('success'), seconds=round(row['wall_seconds'],2))), flush=True)
+                                      success=row['metrics'].get('success'), forced_stop=row['forced_stop'],
+                                      failure_reason=row.get('failure_reason'), seconds=round(row['wall_seconds'], 2))),
+                      flush=True)
                 if row.get('fatal'):
                     raise RuntimeError('Evaluation stopped after fatal model failure; inspect journal before resuming')
     finally:

@@ -1,4 +1,6 @@
 """Streaming cache: GDN recurrent state kept in FP32, full-attention K/V managed by the memory."""
+from copy import copy
+
 import torch
 from transformers.cache_utils import DynamicCache, LinearAttentionLayer
 
@@ -20,6 +22,19 @@ def make_stream_cache_fp32(text_config):
         if kind == "linear_attention":
             cache.layers[i] = FP32LinearAttentionLayer()
     return cache
+
+
+def fork_stream_cache(cache):
+    """Fork an append by copying the tensors native GDN updates in place."""
+    result = copy(cache)
+    result.layers = [copy(layer) for layer in cache.layers]
+    for layer in result.layers:
+        if isinstance(layer, FP32LinearAttentionLayer):
+            if layer.is_conv_states_initialized:
+                layer.conv_states = layer.conv_states.clone()
+            if layer.is_recurrent_states_initialized:
+                layer.recurrent_states = layer.recurrent_states.clone()
+    return result
 
 
 def kv_length(cache):
