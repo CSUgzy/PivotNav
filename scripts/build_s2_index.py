@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--collection", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--count", type=int, help="Even number of online episodes to index. Defaults to all valid episodes.")
+    parser.add_argument("--corrections", type=Path, help="Use the audited complementary paper mix")
     parser.add_argument("--seed", type=int, default=429)
     parser.add_argument("--base-model", type=Path, default=ROOT / "checkpoints/Qwen3.5-4B")
     args = parser.parse_args()
@@ -33,7 +34,8 @@ def main():
     navigation = json.loads((checkpoint / "navigation.json").read_text())
     serializer = EpisodeSerializer(AutoProcessor.from_pretrained(args.base_model, local_files_only=True),
                                    navigation["config"])
-    audit = build_dagger_index(args.s1_index, args.collection, args.count, args.seed, args.out, serializer)
+    audit = build_dagger_index(args.s1_index, args.collection, args.count, args.seed, args.out, serializer,
+                               corrections=args.corrections)
     print(json.dumps(audit, indent=2))
 
 

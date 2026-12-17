@@ -16,6 +16,7 @@ from qwen_vl.eval.habitat_r2r import atomic_json, sha256
 from qwen_vl.memory.contract import canonical_sha256
 
 VERSION = 3
+COMPLEMENTARY = "complementary_by_source_uid"
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ def _validate_actions(executed, expert, proposed, termination, cap):
     raise ValueError("DAgger executed actions and termination disagree")
 
 
-def _audit_episode(collection, path, parent, serializer, context, cap):
+def _audit_episode(collection, path, parent, serializer, context, cap, stop_step=None):
     entry = _json(path)
     if entry.get("dataset") != parent.dataset or str(entry.get("episode_id")) != parent.episode_id:
         raise ValueError(f"DAgger source differs from the frozen index: {path}")
@@ -134,6 +135,14 @@ def _audit_episode(collection, path, parent, serializer, context, cap):
             if (image.format, image.mode, image.size) != ("PNG", "RGB", (640, 480)):
                 raise ValueError(f"Invalid DAgger frame: {frame}")
             image.verify()
+    if stop_step is not None:
+        if type(stop_step) is not int or not 0 <= stop_step < len(rows) or proposed[stop_step] != 0:
+            raise ValueError(f"Invalid derived STOP position in {path}")
+        end = stop_step + 1
+        rows, expected_names, digests = rows[:end], expected_names[:end], digests[:end]
+        executed, expert, proposed = executed[:stop_step] + [0], expert[:stop_step] + [0], proposed[:end]
+        termination = "executed_stop"
+        reserve = logical_reservation(prefix, executed, context)
     return dict(sample_uid=f"dagger/{parent.dataset}/train/{parent.episode_id}", source_uid=parent.uid,
                 dataset=parent.dataset, episode_id=parent.episode_id, scene=parent.scene,
                 instruction=parent.instruction, frame_dir=frame_dir, frames=expected_names, frame_sha256=digests,
@@ -143,7 +152,7 @@ def _audit_episode(collection, path, parent, serializer, context, cap):
                 logical_token_reservation=reserve, episode_digest=sha256(path))
 
 
-def build_dagger_index(s1_index, collection, count, seed, out, serializer):
+def build_dagger_index(s1_index, collection, count, seed, out, serializer, *, corrections=None):
     s1_index, collection, out = (Path(p).resolve() for p in (s1_index, collection, out))
     parent, episodes = load_index(s1_index)
     if parent["version"] != 2:
@@ -175,15 +184,39 @@ def build_dagger_index(s1_index, collection, count, seed, out, serializer):
             rejected.append(uid)
         else:
             raise ValueError(f"Collection is incomplete for {uid}")
-    if count is None:
-        count = len(ready)
-    if count < 2 or count % 2:
-        raise ValueError("An even online count of at least two is required for the 2:1 mix")
-    selected = set(_sample(ready, count, seed, "online", lambda path: str(path.relative_to(collection))))
-    online = [_audit_episode(collection, path, ep, serializer, context, cap)
-              for path, ep in ready if path in selected]
-    replay = _sample([(uid, episodes[uid]) for uid in sorted(train)], count // 2,
-                     seed, "s1-replay", lambda uid: uid)
+    mix = {}
+    if corrections is None:
+        if count is None:
+            count = len(ready)
+        if count < 2 or count % 2:
+            raise ValueError("An even online count of at least two is required for the 2:1 mix")
+        selected = set(_sample(ready, count, seed, "online", lambda path: str(path.relative_to(collection))))
+        online = [_audit_episode(collection, path, ep, serializer, context, cap)
+                  for path, ep in ready if path in selected]
+        replay = _sample([(uid, episodes[uid]) for uid in sorted(train)], count // 2,
+                         seed, "s1-replay", lambda uid: uid)
+    else:
+        corrections = Path(corrections).resolve()
+        if count is not None or contract.get("takeover_mode") != "paper":
+            raise ValueError("Complementary indexing requires the complete paper collection")
+        audited = _json(corrections)
+        if (audited["collection_sha256"] != sha256(contract_path)
+                or set(audited["episodes"]) != set(proposed) or audited["status"] != "go"):
+            raise ValueError("Corrections must pass the audit and cover the frozen cohort")
+        online = []
+        for path, ep in ready:
+            finding = audited["episodes"][ep.uid]
+            if finding["raw_episode_sha256"] != sha256(path):
+                raise ValueError(f"Raw paper episode differs from its audit: {ep.uid}")
+            if finding["keep"] != _json(path)["raw_rollout_metrics"]["keep"]:
+                raise ValueError(f"Paper retention differs from raw rollout: {ep.uid}")
+            if finding["keep"]:
+                online.append(_audit_episode(collection, path, ep, serializer, context, cap,
+                                             stop_step=finding["stop_step"]))
+        selected_uids = {row["source_uid"] for row in online}
+        replay = [uid for uid in proposed if uid not in selected_uids]
+        count = len(proposed)
+        mix = dict(mix_policy=COMPLEMENTARY, corrections=str(corrections), corrections_sha256=sha256(corrections))
     rows = [{"sample_uid": uid, "source_uid": uid, "source": "s1"} for uid in replay]
     rows += [row | {"source": "s2"} for row in online]
     rows.sort(key=lambda row: _rank(seed, "mix-order", row["sample_uid"]))
@@ -199,7 +232,7 @@ def build_dagger_index(s1_index, collection, count, seed, out, serializer):
                         weights_sha256=contract["weights_sha256"], calibration_sha256=contract["calibration_sha256"],
                         navigation_sha256=contract["navigation_sha256"], context=context,
                         max_steps=cap, dev=parent["split"]["dev"], episodes_sha256=sha256(staging / "episodes.jsonl"),
-                        mix_sha256=sha256(staging / "mix_order.json"))
+                        mix_sha256=sha256(staging / "mix_order.json"), **mix)
         atomic_json(staging / "manifest.json", manifest)
         audit = dict(requested=count, online_counts=dict(Counter(r["dataset"] for r in online)),
                      s1_counts=dict(Counter(episodes[uid].dataset for uid in replay)), rejected=rejected,
@@ -242,7 +275,23 @@ def load_dagger_index(path, expected_parent=None):
     if order != [r["sample_uid"] for r in rows] or len(order) != len(set(order)):
         raise ValueError("Invalid DAgger mix order")
     counts = Counter(row["source"] for row in rows)
-    if not counts["s1"] or counts["s2"] != 2 * counts["s1"] or counts.keys() != {"s1", "s2"}:
+    policy = manifest.get("mix_policy", "2:1")
+    corrected = {}
+    if policy == COMPLEMENTARY:
+        corrections = Path(manifest["corrections"])
+        if sha256(corrections) != manifest["corrections_sha256"]:
+            raise ValueError("Paper correction digest differs")
+        audit = _json(corrections)
+        corrected = audit["episodes"]
+        expected = [f"{dataset}:train:{uid}" for dataset, ids in contract["ids"].items() for uid in ids]
+        sources = [row["source_uid"] for row in rows]
+        if (contract.get("takeover_mode") != "paper" or audit["status"] != "go"
+                or audit["collection_sha256"] != manifest["collection_sha256"]
+                or len(sources) != len(set(sources)) or set(sources) != set(expected) or set(corrected) != set(expected)
+                or any(row["source"] != ("s2" if corrected[row["source_uid"]]["keep"] else "s1")
+                       for row in rows)):
+            raise ValueError("Complementary index differs from the frozen instruction cohort")
+    elif policy != "2:1" or not counts["s1"] or counts["s2"] != 2 * counts["s1"] or counts.keys() != {"s1", "s2"}:
         raise ValueError("Invalid DAgger source proportions")
     for row in rows:
         uid = row["source_uid"]
@@ -261,6 +310,24 @@ def load_dagger_index(path, expected_parent=None):
             raise ValueError(f"Unexpected DAgger frame directory: {folder}")
         if sha256(folder / "episode.json") != row["episode_digest"]:
             raise ValueError(f"DAgger episode digest changed: {uid}")
+        if policy == COMPLEMENTARY:
+            finding = corrected[uid]
+            raw = _json(folder / "episode.json")
+            stop = finding["stop_step"]
+            if stop is not None and (type(stop) is not int or not 0 <= stop < len(raw["actions"])
+                                     or raw["actions"][stop]["proposed_action"] != 0):
+                raise ValueError(f"Invalid audited STOP: {uid}")
+            prefix = raw["actions"] if stop is None else raw["actions"][:stop + 1]
+            if (finding["raw_episode_sha256"] != row["episode_digest"]
+                    or row["frame_sha256"] != raw["frame_sha256"][:len(prefix)]
+                    or row["proposed_actions"] != [step["proposed_action"] for step in prefix]):
+                raise ValueError(f"Paper row differs from its raw prefix: {uid}")
+            for name in ("executed", "expert"):
+                actions = [step[f"{name}_action"] for step in prefix]
+                if stop is not None:
+                    actions[-1] = 0
+                if row[f"{name}_actions"] != actions:
+                    raise ValueError(f"Paper actions differ from the audited prefix: {uid}")
         executed = tuple(row["executed_actions"])
         expert = tuple(row["expert_actions"])
         proposed = tuple(row["proposed_actions"])

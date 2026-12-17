@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect, index, train, and screen the full Stage 2 run after the Pilot passes."""
+"""Collect, index, train, and screen the full Stage 2 run with repeated-turn weighting."""
 
 import argparse
 from collections import Counter
@@ -21,6 +21,7 @@ import stage0
 STEPS = (2100, 2363, 2494, 2625)
 SHARDS = 128
 DATASETS = tuple(collect.REPLAY_DATASETS)
+REPEATED_FORWARD_TURN_WEIGHT = 0.0
 
 
 def uid(row):
@@ -188,9 +189,44 @@ def training_command(args, pool, mega):
                    "--out", args.out / "training", "--gpus", len(args.gpus), "--updates", STEPS[-1],
                    "--accumulate", 8, "--rank", 32, "--alpha", 64, "--seed", pool["seed"], "--lr", "3e-5",
                    "--warmup", ".05", "--weight-decay", ".01", "--native-parameters", "gdn", "--gdn-lr", "3e-6",
-                   "--gdn-weight-decay", 0, "--supervision", "expert", "--mega-batch-size", mega,
+                   "--gdn-weight-decay", 0, "--supervision", "expert",
+                   "--repeated-forward-turn-weight", REPEATED_FORWARD_TURN_WEIGHT, "--mega-batch-size", mega,
                    "--prefetch-steps", 1, "--activation-checkpoint", "full", "--save-every", 64,
                    "--eval-every", 128, "--export-every", 0, "--snapshot-steps", *STEPS, "--resume")
+
+
+def weighted_pilot_gate(variant, pilot, pool, panel, panel_sha, baseline, baseline_rows):
+    training = variant / "training"
+    checkpoint = training / "snapshots/step_000288/checkpoint"
+    snapshot = stage0.load(checkpoint / "sft_run.json")
+    verification = stage0.load(training / "verification.json")
+    saved = snapshot["args"]
+    if (snapshot["step"] != 288 or verification["step"] != 288 or verification["strict_load"] is not True
+            or saved.get("repeated_forward_turn_weight") != REPEATED_FORWARD_TURN_WEIGHT
+            or saved.get("supervision") != "expert" or saved.get("s2_index") != str(pilot / "index")
+            or saved.get("init_checkpoint") != pool["checkpoint"]
+            or snapshot.get("initial_weights_sha256") != pool["checkpoint_weights_sha256"]
+            or not (checkpoint / "model.safetensors").is_file()):
+        raise ValueError("The weighted Pilot checkpoint differs from the full training recipe")
+
+    directory = variant / "dev_exact"
+    summary_path = directory / "summary.json"
+    if not summary_path.is_file():
+        return ["incomplete_exact"]
+    result = stage0.load(summary_path)
+    metrics, rows = saved_evidence(directory)
+    if (result["step"] != 288 or result["checkpoint"] != str(checkpoint) or result["panel_sha256"] != panel_sha
+            or result["baseline"] != baseline or result["by_dataset"] != metrics
+            or any(set(baseline_rows[ds]) != set(rows[ds])
+                   or set(baseline_rows[ds]) != {row["episode_id"] for row in panel["datasets"][ds]["episodes"]}
+                   for ds in DATASETS)):
+        raise ValueError("Weighted Pilot exact evaluation differs from the frozen 200+200 panel")
+    weights = stage0.sha256(checkpoint / "model.safetensors")
+    for dataset in DATASETS:
+        contract = stage0.load(directory / dataset / "merged/evaluation_contract.json")
+        if contract["weights_sha256"] != weights:
+            raise ValueError(f"Weighted Pilot evaluation used different weights for {dataset}")
+    return [name for name, passed in panel_checks(metrics, baseline).items() if not passed]
 
 
 def screen(args, panel, baseline):
@@ -227,6 +263,8 @@ def main():
     parser.add_argument("--out", type=Path, default=stage0.ROOT / "results/s2_dagger/full")
     parser.add_argument("--gpus", type=collect.gpu_list, default=["0", "1", "2", "3"])
     parser.add_argument("--workers-per-gpu", type=int, default=6, help="Collection workers per GPU")
+    parser.add_argument("--allow-pilot-non-go", action="store_true",
+                        help="Proceed if weighted Pilot exact is incomplete or misses a performance threshold")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     if len(args.gpus) not in (4, 8) or args.workers_per_gpu < 1:
@@ -282,7 +320,14 @@ def main():
             or champion["checkpoint"] != pool["checkpoint"]):
         raise ValueError("Champion or exact panel differs from the frozen Pilot inputs")
     train_cmd = training_command(args, pool, mega)
-    baseline_path = pilot / "dev_exact/summary.json"
+    stage1_dir = (Path(pool["checkpoint"]).parents[2] / "snapshot_screen"
+                  / f"full_panel_{champion['step']}" / "dev_exact")
+    baseline, baseline_rows = saved_evidence(stage1_dir)
+    weighted = args.out.parent / "pilot_diagnostic/turn_weighted"
+    failures = weighted_pilot_gate(weighted, pilot, pool, panel, panel_sha, baseline, baseline_rows)
+    if failures:
+        print(f"Weighted Pilot exact gate: {', '.join(failures)}. "
+              f"Override selected: {args.allow_pilot_non_go}", flush=True)
     print(f"Reuse {len(accepted)} Pilot episodes, collect {len(primaries)} new episodes in {SHARDS} shards, "
           f"and allow {reserve_budget} same-stratum replacements.", flush=True)
     if args.dry_run:
@@ -290,25 +335,11 @@ def main():
         print(shlex.join(collect_command(args, first / "manifest.json", first / "collection", pool)))
         print(shlex.join(index_cmd))
         print(shlex.join(train_cmd))
-        print(f"Exact 200+200 panel at steps {STEPS}. Pilot evaluation present: {baseline_path.is_file()}")
+        print(f"Exact 200+200 panel at steps {STEPS}.")
         return
 
-    if not baseline_path.is_file():
-        raise ValueError(f"Waiting for the Pilot step-288 exact evaluation at {baseline_path}")
-    pilot_result = stage0.load(baseline_path)
-    stage1_dir = (Path(pool["checkpoint"]).parents[2] / "snapshot_screen"
-                  / f"full_panel_{champion['step']}" / "dev_exact")
-    baseline, baseline_rows = saved_evidence(stage1_dir)
-    pilot_metrics, pilot_eval_rows = saved_evidence(pilot / "dev_exact")
-    if (pilot_result["step"] != 288 or pilot_result["panel_sha256"] != panel_sha
-            or pilot_result["baseline"] != baseline or pilot_result["by_dataset"] != pilot_metrics
-            or any(set(baseline_rows[ds]) != set(pilot_eval_rows[ds])
-                   or set(baseline_rows[ds]) != {row["episode_id"] for row in panel["datasets"][ds]["episodes"]}
-                   for ds in DATASETS)):
-        raise ValueError("Pilot exact evaluation differs from the frozen 200+200 panel")
-    checks = panel_checks(pilot_metrics, baseline)
-    if not all(checks.values()):
-        raise ValueError(f"Pilot exact gate failed: {[name for name, passed in checks.items() if not passed]}")
+    if "coverage" in failures or (failures and not args.allow_pilot_non_go):
+        raise ValueError(f"Weighted Pilot exact gate did not pass: {failures}")
 
     run_env = os.environ | {"CUDA_VISIBLE_DEVICES": ",".join(args.gpus)}
     count = subprocess.check_output([sys.executable, "-c", "import torch; print(torch.cuda.device_count())"],
@@ -319,7 +350,9 @@ def main():
         pool_sha = stage0.sha256(pool_path)
         pilot_contract_sha = stage0.sha256(pilot_collection / "contract.json")
         stage0.freeze(run_contract, dict(pool_sha256=pool_sha, pilot_contract_sha256=pilot_contract_sha,
-                                         panel_sha256=panel_sha, mega_batch_size=mega, num_shards=SHARDS))
+                                         panel_sha256=panel_sha, mega_batch_size=mega, num_shards=SHARDS,
+                                         repeated_forward_turn_weight=REPEATED_FORWARD_TURN_WEIGHT,
+                                         allow_pilot_non_go=args.allow_pilot_non_go))
         receipt = args.out / "assembly.json"
         if receipt.is_file():
             assembly = stage0.load(receipt)

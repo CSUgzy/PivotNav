@@ -86,3 +86,26 @@ def test_panel_gate_requires_gain_and_checks_timeout_regression():
     assert all(full.panel_checks(candidate, baseline).values())
     candidate["rxr"]["forced_stops"] = 6
     assert not full.panel_checks(candidate, baseline)["rxr_timeouts"]
+
+
+def test_full_training_uses_the_weighted_pilot_recipe(tmp_path):
+    args = SimpleNamespace(out=tmp_path, gpus=list(map(str, range(4))))
+    pilot = tmp_path / "pilot"
+    variant = tmp_path / "turn_weighted"
+    training = variant / "training"
+    checkpoint = training / "snapshots/step_000288/checkpoint"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "model.safetensors").touch()
+    pool = dict(checkpoint="/stage1", seed=429, checkpoint_weights_sha256="digest")
+    snapshot = dict(step=288, initial_weights_sha256=pool["checkpoint_weights_sha256"],
+                    args=dict(s2_index=str(pilot / "index"), init_checkpoint=pool["checkpoint"],
+                              supervision="expert", repeated_forward_turn_weight=0.0))
+    (training / "verification.json").write_text(json.dumps(dict(step=288, strict_load=True)))
+    (checkpoint / "sft_run.json").write_text(json.dumps(snapshot))
+    command = full.training_command(args, pool, 0)
+    assert command[command.index("--repeated-forward-turn-weight") + 1] == "0.0"
+    assert full.weighted_pilot_gate(variant, pilot, pool, {}, "panel", {}, {}) == ["incomplete_exact"]
+    snapshot["args"]["repeated_forward_turn_weight"] = .25
+    (checkpoint / "sft_run.json").write_text(json.dumps(snapshot))
+    with pytest.raises(ValueError, match="differs from the full training recipe"):
+        full.weighted_pilot_gate(variant, pilot, pool, {}, "panel", {}, {})

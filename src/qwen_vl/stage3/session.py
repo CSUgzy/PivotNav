@@ -1,0 +1,188 @@
+"""Exact physical-time rollback and multi-action scores for ForkPO."""
+
+import hashlib
+import time
+
+import numpy as np
+import torch
+
+from qwen_vl.contracts import HABITAT_IDS, parse_action
+from qwen_vl.stream.cache import assert_state_dtypes
+from qwen_vl.stream.session import StreamSession
+
+
+GDN_LAYERS = (2, 6, 10, 14, 18, 22, 26, 30)
+
+
+class Stage3Session(StreamSession):
+    @torch.inference_mode()
+    def reset(self, episode_uid, instruction, seed=429):
+        self.anchor = None
+        super().reset(episode_uid, instruction)
+        if tuple(self.memory.scorers) != GDN_LAYERS or self.memory.spec.statistic != "net_state_drift":
+            raise ValueError("ForkPO requires the eight frozen net_state_drift scoring layers")
+        self.rng = torch.Generator(device="cpu").manual_seed(seed)
+
+    @torch.inference_mode()
+    def save_anchor(self, uid):
+        self._check_session(uid)
+        if self.memory.segment_kind is not None or any(group.end is None for group in self.memory.groups):
+            raise ValueError("Anchor requires a closed response group")
+        if any(scorer.pending for scorer in self.memory.scorers.values()):
+            raise ValueError("Anchor requires flushed response scorers")
+        self.anchor = None
+        start = time.perf_counter()
+        self.anchor = (self.next_step, self._state().clone(), self.rope(), self.rng.get_state())
+        torch.cuda.synchronize()
+        return dict(seconds=time.perf_counter() - start, step=self.next_step)
+
+    def rope(self):
+        rope = self.model.backbone.model.rope_deltas
+        return None if rope is None else rope.clone()
+
+    @torch.inference_mode()
+    def rewind(self, uid, seed=None):
+        self._check_session(uid, allow_proposal=True)
+        if self.anchor is None:
+            raise ValueError("No saved anchor")
+        start = time.perf_counter()
+        step, state, rope, rng = self.anchor
+        self._load_state(state.clone())
+        self.model.backbone.model.rope_deltas = None if rope is None else rope.clone()
+        self.next_step = step
+        self.last_request = self.last_result = self.pending_proposal = None
+        self.rng.set_state(rng)
+        if seed is not None:
+            self.rng.manual_seed(seed)
+        self.memory.assert_invariants(self.cache)
+        assert_state_dtypes(self.cache)
+        torch.cuda.synchronize()
+        return dict(seconds=time.perf_counter() - start, step=step)
+
+    def score_actions(self, hidden):
+        """Score each canonical sequence, including EOS, with shared token prefixes."""
+        root = self._state()
+        scores = [None] * len(HABITAT_IDS)
+        codes = [tuple(tokens) for tokens in self.serializer.action_ids]
+
+        def visit(current, indices, offset, total):
+            logits = self.model.backbone.lm_head(current[0, -1]).float().log_softmax(-1)
+            groups = {}
+            for index in indices:
+                token = codes[index][offset]
+                groups.setdefault(token, []).append(index)
+            state = self._state()
+            for token, group in groups.items():
+                score = total + logits[token]
+                tail = []
+                for index in group:
+                    if len(codes[index]) == offset + 1:
+                        scores[index] = score
+                    else:
+                        tail.append(index)
+                if tail:
+                    self._load_state(state.fork_response())
+                    visit(self._write_response_token(token), tail, offset + 1, score)
+        try:
+            visit(hidden, range(len(codes)), 0, 0.)
+        finally:
+            self._load_state(root)
+        scores = torch.stack(scores)
+        probabilities = scores.softmax(0)
+        values = probabilities.tolist()
+        logs = scores.tolist()
+        indices = sorted(range(len(codes)), key=lambda index: (-logs[index], index))
+        return dict(log_probs=dict(zip(HABITAT_IDS, logs)), probabilities=dict(zip(HABITAT_IDS, values)),
+                    ranked=[HABITAT_IDS[i] for i in indices], margin=values[indices[0]] - values[indices[1]])
+
+    @torch.inference_mode()
+    def action(self, uid, step, rgb, *, action=None, replay_tokens=None, score=False, sample=False, cap=False):
+        self._check_session(uid)
+        if step != self.next_step or step != self.memory_step:
+            raise ValueError("Physical and model steps differ")
+        if action is not None and (type(action) is not int or action not in HABITAT_IDS):
+            raise ValueError("Invalid forced action")
+        if replay_tokens is not None and action is None:
+            raise ValueError("Token replay requires an executed action")
+        started = time.perf_counter()
+        hidden = self._read_observation(rgb, None)
+        observations = time.perf_counter() - started
+        observed = self._state()
+        scoring = 0.
+        signals = {}
+        if score or sample:
+            tick = time.perf_counter()
+            signals = self.score_actions(hidden)
+            scoring = time.perf_counter() - tick
+        if score:
+            signals["gdn"] = {gdn: float(self.memory.groups[-1].scores[attention])
+                              for gdn, attention in self.memory.spec.scoring_pairs}
+
+        forced_stop = False
+        if action is None and not sample:
+            if cap:
+                self._load_state(observed.fork_response())
+            cls, tokens, _ = self._decode_action(hidden)
+            action = HABITAT_IDS[cls]
+            if cap and action != 0:
+                self._load_state(observed)
+                forced_stop, action = True, 0
+                tokens = self.serializer.action_ids[HABITAT_IDS.index(action)]
+                for token in tokens:
+                    self._write_response_token(token)
+        else:
+            if action is None:
+                probabilities = torch.tensor([signals["probabilities"][a] for a in HABITAT_IDS])
+                action = HABITAT_IDS[int(torch.multinomial(probabilities, 1, generator=self.rng))]
+                if cap and action != 0:
+                    forced_stop, action = True, 0
+            tokens = self.serializer.action_ids[HABITAT_IDS.index(action)] if replay_tokens is None else replay_tokens
+            if replay_tokens is not None:
+                if tokens[-1] != self.serializer.eos or self.serializer.eos in tokens[:-1]:
+                    raise ValueError("Invalid replay response boundary")
+                response = self.serializer.tokenizer.decode(tokens[:-1], skip_special_tokens=False,
+                                                            clean_up_tokenization_spaces=False)
+                if HABITAT_IDS[parse_action(response)] != action:
+                    raise ValueError("Replayed response differs from executed action")
+            for token in tokens:
+                self._write_response_token(token)
+        self.memory.close_group(self.positions.logical_token_count)
+        self.next_step += 1
+        self.memory_step += 1
+        torch.cuda.synchronize()
+        return dict(action=action, tokens=tokens, forced_stop=forced_stop, observation_seconds=observations,
+                    scoring_seconds=scoring, seconds=time.perf_counter() - started, **signals)
+
+    @torch.inference_mode()
+    def state_digest(self, uid):
+        self._check_session(uid)
+        digest = hashlib.sha256()
+
+        def add(value):
+            if torch.is_tensor(value):
+                digest.update(str((tuple(value.shape), value.dtype)).encode())
+                digest.update(value.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes())
+            elif isinstance(value, np.ndarray):
+                digest.update(str((value.shape, value.dtype)).encode())
+                digest.update(value.tobytes())
+            elif isinstance(value, dict):
+                for key in sorted(value):
+                    add(key)
+                    add(value[key])
+            elif isinstance(value, (tuple, list)):
+                add(len(value))
+                for child in value:
+                    add(child)
+            else:
+                digest.update(repr(value).encode())
+        for layer in self.cache.layers:
+            add(vars(layer))
+        memory = self.memory
+        add((self.next_step, self.memory_step, vars(self.positions), self.rope(), self.rng.get_state()))
+        add((memory.prefix_length, memory.segment_kind, memory.promotions, memory.resident,
+             memory.pending_scores, [vars(group) for group in memory.groups]))
+        for scorer in memory.scorers.values():
+            add((scorer.state, scorer.conv_tail, scorer.pending))
+        for bank in memory.running.values():
+            add(vars(bank))
+        return digest.hexdigest()

@@ -53,8 +53,10 @@ def _train_cpu(out, process, run, limit, resume, signal_rank=None):
                            profile=True)
 
     def report_dev(step):
-        assert process.primary
-        (out / f"dev_step_{step:06d}.json").write_text("{}")
+        ranks = process.gather(process.rank)
+        if process.primary:
+            assert ranks == list(range(process.world_size))
+            (out / f"dev_step_{step:06d}.json").write_text("{}")
 
     # Consume all three CPU RNGs without introducing noise into the gradient.
     def get_sequence(episode):
@@ -71,7 +73,7 @@ def _train_cpu(out, process, run, limit, resume, signal_rank=None):
           patch.object(trainer, "restore_adapters", lambda model, state: model.load_state_dict(state)),
           patch.object(trainer, "gradient_groups", lambda model: {"all": list(model.parameters())})):
         step = trainer.train(model, model, list(model.parameters()), sampler, run, args,
-                             get_sequence, lambda *_: None, report_dev, process)
+                             get_sequence, lambda *_: None, report_dev, process, distributed_dev=True)
     assert step == limit
     return model
 
@@ -123,6 +125,63 @@ def test_lpt_assigns_long_tracks_first_with_stable_ties():
     assert local_episodes(batch, 0, 1) == batch
     params = [torch.nn.Parameter(torch.ones(n)) for n in (2, 3, 1)]
     assert parameter_buckets(params, capacity=4) == [params[:1], params[1:]]
+
+
+def _evaluation_ranks(rank, rendezvous):
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=Path(rendezvous).as_uri(), rank=rank, world_size=4,
+                            timeout=timedelta(seconds=45))
+    process = TrainingProcess("cpu", rank, world_size=4)
+    episodes = [Episode(uid, steps) for uid, steps in (("a", 1), ("b", 5), ("c", 2))]
+    for i, episode in enumerate(episodes):
+        episode.dataset = ("r2r", "rxr")[i % 2]
+        episode.actions = [i % 2] * len(episode)
+        episode.expert_actions = [1] * len(episode)
+        episode.scores = torch.nn.functional.one_hot(torch.arange(len(episode)) % 2, 2).float() * (i + 1)
+        episode.targets = torch.tensor(episode.actions)
+    model = torch.nn.Identity()
+    model.memory_spec = SimpleNamespace(scoring_pairs=[(2, 3)])
+
+    def forward(model, episode, *args, norms=None, **kwargs):
+        if norms is not None:
+            norms[2] = episode.scores[:, 0].tolist()
+        return episode.scores
+
+    try:
+        with (patch.object(trainer, "supervised_forward", forward),
+              patch.object(trainer, "action_losses", lambda logits, ep:
+                           torch.nn.functional.cross_entropy(logits, ep.targets, reduction="none")),
+              patch.object(trainer, "exact_actions", lambda logits, ep: logits.argmax(-1).eq(ep.targets).tolist()),
+              patch.object(trainer, "encode_episode", lambda model, serializer, root, ep, **kwargs: ep)):
+            expected, expected_tokens = trainer.accuracy(
+                model, ((ep, ep) for ep in episodes), "sparse", supervision="executed")
+            seen = []
+
+            def encode(episode):
+                seen.append(episode.uid)
+                return episode
+
+            actual, tokens = trainer.evaluate_accuracy(
+                process, model, episodes, encode, "sparse", 16,
+                supervision="executed", return_predictions=True)
+            assert actual == expected
+            assert torch.equal(tokens, expected_tokens)
+            shards = process.gather(seen)
+            if process.primary:
+                assert shards == [["b"], ["c"], ["a"], []]
+            accuracy, tokens = trainer.evaluate_accuracy(
+                process, model, episodes, encode, "sparse", 16, supervision="executed")
+            assert accuracy == expected and tokens is None
+
+            serial = trainer.calibrate(model, None, None, episodes, "index", 128, {}, 16)
+            sharded = trainer.calibrate(model, None, None, episodes, "index", 128, {}, 16, process=process)
+            assert sharded == serial
+    finally:
+        process.close()
+
+
+def test_four_ranks_preserve_dev_metrics_token_order_and_calibration(tmp_path):
+    mp.spawn(_evaluation_ranks, args=(tmp_path / "eval_rendezvous",), nprocs=4)
 
 
 @pytest.mark.parametrize("resume_args", [

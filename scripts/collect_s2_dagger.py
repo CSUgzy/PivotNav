@@ -24,6 +24,7 @@ import numpy as np
 import evaluate
 import export_3a_geometry as geometry
 import stage0
+from paper_aligned_dagger import PaperRouteExpert, PaperTakeover, raw_metrics
 from stage0_replay import habitat_env
 from qwen_vl.contracts import invalid_policy_response
 from qwen_vl.data.sft_actions import REPLAY_DATASETS
@@ -32,6 +33,7 @@ from qwen_vl.eval.habitat_r2r import ModelProcess, ModelProcessError, atomic_jso
 
 ROUTE_LOOKAHEAD_M = 1.25
 ROUTE_MATCH_RADIUS_M = 1.5
+FOLLOWER_GOAL_RADIUS_M = .35
 RXR_RELOCATION_WINDOW_M = 15.
 RXR_RELOCATION_RADIUS_M = 1.
 RXR_RELOCATION_ADVANTAGE_M = .25
@@ -88,7 +90,8 @@ class RouteExpert:
         self.distance_along = 0.
         self.previous_position = None
         self.goals = tuple(np.asarray(goal, dtype=np.float32) for goal in goals)
-        self.follower = ShortestPathFollower(env.sim, goal_radius=.35, return_one_hot=False, stop_on_error=False)
+        self.follower = ShortestPathFollower(env.sim, goal_radius=FOLLOWER_GOAL_RADIUS_M,
+                                             return_one_hot=False, stop_on_error=False)
         self.follower_error = GreedyFollowerError
 
     def projections(self, position, start, stop):
@@ -140,8 +143,9 @@ class RouteExpert:
     def target(self, along):
         return min(int(np.searchsorted(self.arc, along + ROUTE_LOOKAHEAD_M)), len(self.reference) - 1)
 
-    def movement(self, target, dtg, *, allow_goal=True):
+    def movement(self, target, dtg, *, allow_goal=True, terminal_goal=None):
         targets = (self.reference[target], *self.goals) if allow_goal else (self.reference[target],)
+        reference_stopped = False
         for index, goal in enumerate(targets):
             try:
                 action = self.follower.get_next_action(goal)
@@ -149,6 +153,10 @@ class RouteExpert:
                 continue
             if action in (1, 2, 3):
                 return int(action), "lookahead" if index == 0 else "goal_fallback"
+            if index == 0:
+                reference_stopped = action == 0
+            elif reference_stopped and action == 0 and goal is terminal_goal:
+                return 0, "terminal_follower_stop"
         raise ExpertRouteUnavailable(f"No expert movement to reference index {target}, DTG {dtg}")
 
     def action(self, position, dtg):
@@ -311,6 +319,19 @@ class R2RGoalExpert(RouteExpert):
 class RxRRouteExpertV4(RouteExpertV3):
     """Track ordered RxR geometry through reachable shortcuts and re-entry."""
 
+    def terminal_goal(self, position, dtg, target, reliable):
+        radius = FOLLOWER_GOAL_RADIUS_M
+        if (target != len(self.reference) - 1 or dtg is None or dtg > radius or not reliable
+                or abs(float(position[1] - self.reference[target][1])) > radius):
+            return None
+        corridors = self.candidates(position, 0., float(self.arc[-1]), ROUTE_MATCH_RADIUS_M, 1.5)
+        if len(corridors) != 1 or corridors[0][3] != len(self.segments) - 1:
+            return None
+        for goal in self.goals:
+            if abs(float(position[1] - goal[1])) <= radius and self.geodesic(position, goal) <= radius:
+                return goal
+        return None
+
     def action(self, position, dtg):
         motion = self.motion(position)
         moved = motion >= 1e-4
@@ -362,7 +383,8 @@ class RxRRouteExpertV4(RouteExpertV3):
                 self.audit["source"] = "ambiguous_terminal"
                 raise ExpertRouteUnavailable("Could not verify a safe terminal action")
         try:
-            action, self.audit["source"] = self.movement(target, dtg)
+            goal = self.terminal_goal(position, dtg, target, reliable)
+            action, self.audit["source"] = self.movement(target, dtg, terminal_goal=goal)
         except ExpertRouteUnavailable:
             self.audit["source"] = "no_movement"
             raise
@@ -375,8 +397,86 @@ def expert_class(dataset, version):
     return {2: RouteExpert, 3: RouteExpertV3}[version]
 
 
+class EventTakeover:
+    def __init__(self, dataset, min_steps, max_steps):
+        self.dataset = dataset
+        self.min_steps, self.max_steps = min_steps, max_steps
+        self.active = None
+        self.blocks = []
+        self.direction, self.turn_streak, self.off_route_streak = None, 0, 0
+        self.blocked = False
+        self.valid_forward_steps = 0
+        self.latest_forward = False
+
+    def finish(self, step, reason):
+        self.active.update(end_step=step, length=step - self.active["start_step"] + 1,
+                           exit_reason=reason, effective_forward_steps=self.valid_forward_steps)
+        self.blocks.append(self.active)
+        self.active = None
+        self.direction, self.turn_streak, self.off_route_streak = None, 0, 0
+        self.blocked = False
+
+    def begin_step(self, step, residual, draw, probability):
+        if self.active:
+            length = step - self.active["start_step"]
+            on_route = self.dataset != "rxr" or (residual is not None and residual <= 1.)
+            if length >= self.min_steps and self.valid_forward_steps >= 2 and self.latest_forward and on_route:
+                self.finish(step - 1, "recovered_forward")
+        if self.active:
+            return self.active["trigger"]
+        if self.blocks and self.blocks[-1]["end_step"] == step - 1:
+            return "none"
+        if self.blocked:
+            trigger = "blocked_forward"
+        elif self.turn_streak >= 3:
+            trigger = "turn_streak"
+        elif self.off_route_streak >= 3:
+            trigger = "off_route"
+        elif draw < probability:
+            trigger = "random"
+        else:
+            return "none"
+        self.active = dict(id=len(self.blocks) + 1, start_step=step, trigger=trigger)
+        self.valid_forward_steps = 0
+        self.latest_forward = False
+        return trigger
+
+    def observe(self, step, executed, teacher, flags, motion, residual):
+        if self.active:
+            self.latest_forward = executed == 1 and motion >= .15
+            self.valid_forward_steps += self.latest_forward
+            if executed == 0:
+                self.finish(step, "stop")
+            elif step - self.active["start_step"] + 1 >= self.max_steps:
+                self.finish(step, "max_steps")
+            return
+        autonomous = not any(flags.values())
+        direction = teacher if autonomous and executed != teacher and teacher in (2, 3) else None
+        self.turn_streak = self.turn_streak + 1 if direction is not None and direction == self.direction else int(direction is not None)
+        self.direction = direction
+        self.blocked = autonomous and executed == 1 and motion < .10
+        if autonomous and self.dataset == "rxr" and residual is not None and residual > 1.5:
+            self.off_route_streak += 1
+        else:
+            self.off_route_streak = 0
+
+
+def release_recurrence(blocks, episode_steps):
+    releases = [
+        (block["end_step"], next((later["start_step"] for later in blocks[i + 1:]
+                                if later["trigger"] == block["trigger"]), None))
+        for i, block in enumerate(blocks)
+        if block["trigger"] != "random" and block["exit_reason"] in ("recovered_forward", "max_steps")
+    ]
+    return {str(window): dict(
+        recur=sum(next_start is not None and next_start - end <= window for end, next_start in releases),
+        observed=sum(episode_steps - 1 - end >= window or (next_start is not None and next_start - end <= window)
+                     for end, next_start in releases),
+    ) for window in (4, 8)}
+
+
 def rollout(env, policy, episode, expert, rng, probability, takeover_length, max_steps, save_frame, *,
-            protocol="probe-advance", legacy_rng=False):
+            protocol="probe-advance", legacy_rng=False, event=None, paper=None):
     uid = str(episode.episode_id)
     env.current_episode = episode
     observation = env.reset()
@@ -393,13 +493,42 @@ def rollout(env, policy, episode, expert, rng, probability, takeover_length, max
             error = ExpertRouteUnavailable(f"step {step}: {exc}")
             error.audit = getattr(expert, "audit", {})
             raise error from exc
+        if paper is not None:
+            proposal = policy.dagger_propose(uid, step, rgb)
+            proposed = proposal["proposed_action"]
+            decision = paper.decide(proposed, teacher, dtg, progress, expert.waypoint,
+                                    expert.audit["final_waypoint_active"])
+            executed = decision["executed_action"]
+            receipt = policy.dagger_commit(uid, step, executed)
+            if (receipt["habitat_action_id"] != executed or receipt["step_id"] != step
+                    or receipt["episode_uid"] != uid or proposal["step_id"] != step
+                    or proposal["episode_uid"] != uid or receipt["rgb_sha256"] != proposal["rgb_sha256"]
+                    or hashlib.sha256(rgb.tobytes()).hexdigest() != receipt["rgb_sha256"]):
+                raise ValueError(f"RGB or committed action differs at {uid}:{step}")
+            save_frame(step, rgb)
+            rows.append(dict(step=step, proposed_action=proposed, expert_action=teacher,
+                             model_error=proposal["model_error"], position=position.tolist(), dtg_m=dtg,
+                             reference_index=ref_index, reference_progress=progress,
+                             expert_audit=expert.audit, frame_rgb_sha256=receipt["rgb_sha256"],
+                             committed_action=receipt["habitat_action_id"], **decision))
+            observation = env.step(executed)
+            rows[-1]["displacement_m"] = math.dist(rows[-1]["position"], env.sim.get_agent_state().position)
+            if env.episode_over or executed == 0:
+                break
+            continue
         # Consume a fixed uniform per physical step so protocols and takeover
         # probabilities share the same random value whenever both are idle.
         draw = 1. if legacy_rng and remaining else rng.random()
-        if remaining == 0 and draw < probability:
-            takeover_id += 1
-            remaining = takeover_length
-        takeover = remaining > 0
+        if event is None:
+            if remaining == 0 and draw < probability:
+                takeover_id += 1
+                remaining = takeover_length
+            takeover = remaining > 0
+        else:
+            residual = expert.audit.get("local_residual_m")
+            trigger = event.begin_step(step, residual, draw, probability)
+            takeover = event.active is not None
+            takeover_id = event.active["id"] if takeover else 0
         if protocol == "dagger-step":
             receipt = policy.dagger_step(uid, step, rgb, teacher, takeover)
             proposed, executed = receipt["proposed_action"], receipt["executed_action"]
@@ -422,7 +551,7 @@ def rollout(env, policy, episode, expert, rng, probability, takeover_length, max
         if type(executed) is not int or executed not in (0, 1, 2, 3) or receipt["habitat_action_id"] != executed:
             raise ValueError("The streaming process committed an action different from the rollout")
         active_takeover = takeover_id if takeover else None
-        if takeover:
+        if takeover and event is None:
             remaining -= 1
         save_frame(step, rgb)
         rows.append(dict(step=step, proposed_action=proposed, expert_action=teacher,
@@ -431,14 +560,32 @@ def rollout(env, policy, episode, expert, rng, probability, takeover_length, max
                          reference_index=ref_index, reference_progress=progress,
                          expert_audit=getattr(expert, "audit", {})))
         observation = env.step(executed)
+        if event is not None:
+            motion = math.dist(rows[-1]["position"], env.sim.get_agent_state().position)
+            rows[-1].update(takeover_trigger=trigger, displacement_m=motion)
+            event.observe(step, executed, teacher, flags, motion, residual)
         if env.episode_over or executed == 0:
             break
     termination = ("executed_stop" if rows[-1]["executed_action"] == 0 else
                    "step_cap" if len(rows) == max_steps else "unexpected_environment_stop")
     if termination == "unexpected_environment_stop":
         raise RejectedEpisode(f"Environment ended before STOP or the step cap for {uid}")
-    return dict(episode_id=uid, scene_id=episode.scene_id, instruction=instruction, actions=rows,
-                metrics=scalar_metrics(env), termination=termination, capped=termination == "step_cap")
+    result = dict(episode_id=uid, scene_id=episode.scene_id, instruction=instruction, actions=rows,
+                  metrics=scalar_metrics(env), termination=termination, capped=termination == "step_cap")
+    if event is not None:
+        if event.active:
+            event.finish(len(rows) - 1, "episode_end")
+        for block in event.blocks:
+            rows[block["end_step"]].update(takeover_exit_reason=block["exit_reason"],
+                                           takeover_length=block["length"])
+        result.update(takeover_blocks=event.blocks, release_recurrence=release_recurrence(event.blocks, len(rows)))
+    if paper is not None:
+        final_position = env.sim.get_agent_state().position.tolist()
+        reference = expert.dense.reference
+        result.update(final_position=final_position, avg_steps=paper.avg_steps,
+                      raw_rollout_metrics=raw_metrics(rows, final_position, goal_distance(env), reference,
+                                                      paper.model_success))
+    return result
 
 
 @contextmanager
@@ -482,13 +629,19 @@ def collector_policy(args, checkpoint):
         reopen()
 
 
-def run_episode(args, dataset, dataset_out, env, episode, reference, get_policy, reopen, legacy):
+def run_episode(args, dataset, dataset_out, env, episode, reference, get_policy, reopen, legacy, *,
+                sparse=None, gt_steps=None):
     from PIL import Image
 
     eid = str(episode.episode_id)
     for attempt in range(3):
         expert_cls = expert_class(dataset, args.route_expert_version)
         expert = expert_cls(env, reference, [goal.position for goal in episode.goals])
+        paper = None
+        if sparse is not None:
+            dense = RouteExpertV3(env, reference, [goal.position for goal in episode.goals])
+            expert = PaperRouteExpert(env, dataset, sparse, dense, ExpertRouteUnavailable)
+            paper = PaperTakeover(dataset, gt_steps, len(sparse))
         rng = random.Random(int.from_bytes(seeded_rank(f"{dataset}:train:{eid}", args.seed), "big"))
         try:
             with tempfile.TemporaryDirectory(dir=dataset_out) as staging:
@@ -508,9 +661,11 @@ def run_episode(args, dataset, dataset_out, env, episode, reference, get_policy,
                         frame_hashes.append(hashlib.sha256(png).hexdigest())
                         pending.append(writer.submit((folder / f"{step:04d}.png").write_bytes, png))
 
+                    event = (EventTakeover(dataset, args.takeover_min_steps, args.takeover_max_steps)
+                             if getattr(args, "takeover_mode", "fixed") == "event" else None)
                     result = rollout(env, get_policy(), episode, expert, rng, args.expert_probability,
                                      args.takeover_length, args.max_steps, save_frame,
-                                     protocol=args.protocol, legacy_rng=legacy)
+                                     protocol=args.protocol, legacy_rng=legacy, event=event, paper=paper)
                     for write in pending:
                         write.result()
                 if len(frame_hashes) != len(result["actions"]):
@@ -559,6 +714,16 @@ def collection_contract(args, checkpoint, ids, *, manifest_sha=None, shards=None
                     takeover_length=args.takeover_length, max_steps=args.max_steps,
                     route_expert_version=args.route_expert_version, lookahead_m=ROUTE_LOOKAHEAD_M,
                     route_match_radius_m=ROUTE_MATCH_RADIUS_M)
+    if getattr(args, "takeover_mode", "fixed") == "event":
+        contract.update(takeover_mode="event", takeover_min_steps=args.takeover_min_steps,
+                        takeover_max_steps=args.takeover_max_steps)
+    if getattr(args, "takeover_mode", "fixed") == "paper":
+        contract.update(takeover_mode="paper",
+                        paper_source_sha256=stage0.sha256(SCRIPT.with_name("paper_aligned_dagger.py")),
+                        reference_sha256={
+                            str(path.relative_to(stage0.DATA)): stage0.sha256(path)
+                            for dataset in ids for path in paper_reference_paths(dataset)
+                        })
     if args.route_expert_version == 4:
         contract.update(route_experts={"r2r": "goal_shortest_path", "rxr": "reference_path"},
                         rxr_relocation_window_m=RXR_RELOCATION_WINDOW_M,
@@ -568,7 +733,7 @@ def collection_contract(args, checkpoint, ids, *, manifest_sha=None, shards=None
         contract["train_list_sha256"] = stage0.sha256(args.train_list)
     else:
         contract.update(manifest_sha256=manifest_sha, shards=shards)
-        if args.protocol == "dagger-step":
+        if args.protocol in ("dagger-step", "dagger-propose-commit"):
             contract["stream_session_sha256"] = stage0.sha256(evaluate.ROOT / "src/qwen_vl/stream/session.py")
     if args.full_train or manifest_sha is not None:
         contract["index_sha256"] = stage0.sha256(stage0.INDEX)
@@ -604,6 +769,12 @@ def episode_outcome(out, dataset, uid, *, verify=True):
     return name, outcome
 
 
+def paper_reference_paths(dataset):
+    stem = REPLAY_DATASETS[dataset][0]
+    root = stage0.DATA / "datasets" / dataset / "train"
+    return root / f"{stem}.json.gz", root / f"{stem}_gt.json.gz"
+
+
 def collect_episodes(args, checkpoint, ids, *, legacy=False):
     with collector_policy(args, checkpoint) as (get_policy, reopen):
         for dataset, selected in ids.items():
@@ -617,16 +788,30 @@ def collect_episodes(args, checkpoint, ids, *, legacy=False):
             if not pending:
                 continue
             stem, config, *_ = REPLAY_DATASETS[dataset]
-            refs = geometry.read_json(stage0.DATA / f"datasets/{dataset}/train/{stem}_gt.json.gz")
+            annotation, gt = paper_reference_paths(dataset)
+            refs = geometry.read_json(gt)
+            sparse = {}
+            if getattr(args, "takeover_mode", "fixed") == "paper":
+                pending_ids = set(pending)
+                sparse = {str(row["episode_id"]): row["reference_path"]
+                          for row in geometry.read_json(annotation)["episodes"]
+                          if str(row["episode_id"]) in pending_ids}
+                if set(sparse) != pending_ids:
+                    raise ValueError(f"Missing official sparse reference for {dataset}: {pending_ids - sparse.keys()}")
             dataset_out = args.out / dataset
             dataset_out.mkdir(exist_ok=True)
             with habitat_env(dataset, config, pending, "train") as (env, episodes, _):
                 for eid, episode in episodes.items():
                     result, rejection = run_episode(args, dataset, dataset_out, env, episode,
-                                                    refs[eid]["locations"], get_policy, reopen, legacy)
+                                                    refs[eid]["locations"], get_policy, reopen, legacy,
+                                                    sparse=sparse.get(eid), gt_steps=len(refs[eid]["actions"]))
                     if rejection:
+                        if sparse:
+                            raise RuntimeError(f"Paper hard gate failed at {dataset}:{eid}: {rejection[1]['reason']}")
                         yield rejection
                         continue
+                    if sparse and any(row["proposed_action"] is None for row in result["actions"]):
+                        raise RuntimeError(f"Paper hard gate found an invalid model response at {dataset}:{eid}")
                     yield "episode.json", result
                     print(f"{dataset} {eid} {len(result['actions'])} actions", flush=True)
 def summarize(outcomes, scheduled):
@@ -634,6 +819,9 @@ def summarize(outcomes, scheduled):
                             "executed_expert_disagreements", "successful_episodes"), 0)
     report.update(scheduled_episodes=scheduled, expert_failures=[], rejected_episodes=[])
     interventions = Counter()
+    events, exits, lengths = Counter(), Counter(), Counter()
+    recurrence = {str(window): Counter() for window in (4, 8)}
+    event_episodes = 0
     for name, episode in outcomes:
         if name == "expert_failure.json":
             report["expert_failures"].append(episode)
@@ -649,7 +837,21 @@ def summarize(outcomes, scheduled):
                 report["execution_overrides"] += executed != proposed
                 report["executed_expert_disagreements"] += executed != expert
                 interventions[row["intervention"]] += 1
+            if "takeover_blocks" in episode:
+                event_episodes += 1
+                for block in episode["takeover_blocks"]:
+                    events[block["trigger"]] += 1
+                    exits[block["exit_reason"]] += 1
+                    lengths[block["length"]] += 1
+                for window, counts in episode["release_recurrence"].items():
+                    recurrence[window].update(counts)
     report["intervention_counts"] = dict(interventions)
+    if event_episodes:
+        report.update(event_episodes=event_episodes, takeover_triggers=dict(events), takeover_exits=dict(exits),
+                      takeover_lengths=dict(lengths),
+                      release_recurrence={window: dict(counts, rate=counts["recur"] / counts["observed"]
+                                                      if counts["observed"] else None)
+                                          for window, counts in recurrence.items()})
     return report
 
 
@@ -783,6 +985,12 @@ def collect_shard(out, contract, shard, model_python):
         args = argparse.Namespace(out=out, shard_dir=shard_dir, model_python=model_python,
                                   **{key: contract[key] for key in ("route_expert_version", "seed", "expert_probability",
                                                                   "takeover_length", "max_steps", "protocol")})
+        if contract.get("takeover_mode") == "event":
+            args.takeover_mode = "event"
+            args.takeover_min_steps = contract["takeover_min_steps"]
+            args.takeover_max_steps = contract["takeover_max_steps"]
+        elif contract.get("takeover_mode") == "paper":
+            args.takeover_mode = "paper"
         pending = sum(1 for _ in pending_episodes(out, ids))
         result = summarize(collect_episodes(args, Path(contract["checkpoint"]), ids), sum(map(len, ids.values())))
         completed = result["episodes"] + len(result["expert_failures"]) + len(result["rejected_episodes"])
@@ -910,11 +1118,18 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=429)
     parser.add_argument("--per-dataset", type=int, default=2)
     parser.add_argument("--max-steps", type=int, default=48)
-    parser.add_argument("--expert-probability", type=float, default=.3)
+    parser.add_argument("--expert-probability", "--expert-prob", type=float)
     parser.add_argument("--takeover-length", type=int, default=4)
+    parser.add_argument("--takeover-mode", choices=("fixed", "event", "paper"), default="fixed")
+    parser.add_argument("--takeover-min-steps", type=int, default=4)
+    parser.add_argument("--takeover-max-steps", type=int, default=24)
     parser.add_argument("--route-expert-version", type=int, choices=(2, 3, 4), default=2)
-    parser.add_argument("--protocol", choices=("probe-advance", "dagger-step"), default="probe-advance")
+    parser.add_argument("--protocol", choices=("probe-advance", "dagger-step", "dagger-propose-commit"))
     args = parser.parse_args(argv)
+    if args.expert_probability is None:
+        args.expert_probability = {"event": .05, "paper": 0.}.get(args.takeover_mode, .3)
+    if args.protocol is None:
+        args.protocol = "dagger-propose-commit" if args.takeover_mode == "paper" else "probe-advance"
     args.out = args.out.resolve()
     args.model_python = args.model_python.absolute()
     args.habitat_python = args.habitat_python.absolute()
@@ -936,6 +1151,14 @@ def main(argv=None):
         return
     if not (args.checkpoint or args.decision):
         parser.error("A checkpoint or decision is required")
+    if args.takeover_mode == "event" and (args.protocol != "dagger-step" or args.route_expert_version != 4
+            or not 1 <= args.takeover_min_steps <= args.takeover_max_steps):
+        parser.error("Event takeover requires dagger-step, v4 experts and ordered positive takeover bounds")
+    if args.takeover_mode == "paper" and (args.protocol != "dagger-propose-commit"
+            or args.route_expert_version != 4 or args.expert_probability != 0 or not args.manifest):
+        parser.error("Paper takeover requires a manifest, v4, dagger-propose-commit and zero random takeover")
+    if args.protocol == "dagger-propose-commit" and args.takeover_mode != "paper":
+        parser.error("dagger-propose-commit requires paper takeover")
     if (min(args.per_dataset, args.max_steps, args.takeover_length, args.workers_per_gpu) < 1
             or args.max_steps > 500 or not 0 <= args.expert_probability <= 1):
         parser.error("Expected positive counts, a step cap up to 500, and probability in [0, 1]")

@@ -49,8 +49,8 @@ from qwen_vl.training.preflight import (
 )
 from qwen_vl.training.resume import import_state, resume_origin, training_contract
 from qwen_vl.training.trainer import (
-    EpisodeSampler, accuracy, apply_calibration, balanced_dev, calibrate, calibration_episodes,
-    collect_norms, drift_alerts,
+    EpisodeSampler, apply_calibration, balanced_dev, calibrate, calibration_episodes,
+    collect_norms, drift_alerts, evaluate_accuracy,
     memory_artifacts, persistent_zero_stop, resolve_floor_scale, seed_everything, shortest, summarize_norms, train,
 )
 
@@ -82,7 +82,10 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--index", type=Path, default=ROOT / "results/sft/episodes_v2.json")
     parser.add_argument("--s2-index", type=Path, help="Frozen mixed DAgger index directory or manifest.json")
-    parser.add_argument("--supervision", choices=("expert", "executed"), help="DAgger target policy (default: expert)")
+    parser.add_argument("--supervision", choices=("expert", "executed", "matched_expert"),
+                        help="DAgger target policy (default: expert)")
+    parser.add_argument("--repeated-forward-turn-weight", type=float,
+                        help="CE weight after the first same-direction turn label on uninterrupted policy FORWARD steps")
     parser.add_argument("--data-root", type=Path, default=ROOT / "data")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/train/sft.json")
     parser.add_argument("--base-model", type=Path, default=ROOT / "checkpoints/Qwen3.5-4B")
@@ -106,6 +109,8 @@ def arguments():
                         help="Use only 8 short R2R training episodes for overfit diagnostics")
     parser.add_argument("--train-limit", type=int, default=0)
     parser.add_argument("--dev-limit", type=int, default=0)
+    parser.add_argument("--skip-post-training-dev", action="store_true",
+                        help="Skip the full dev pass after strict checkpoint reload")
     parser.add_argument("--train-list", type=Path, help="JSON array of training episode UIDs")
     parser.add_argument("--dev-list", type=Path, help="JSON array of development episode UIDs")
     parser.add_argument("--require-complete", action="store_true",
@@ -189,6 +194,10 @@ def arguments():
             parser.error("--s2-index requires full activation checkpointing")
     elif args.supervision is not None:
         parser.error("--supervision applies only with --s2-index")
+    if args.repeated_forward_turn_weight is not None and (
+            not args.s2_index or args.supervision not in (None, "expert")
+            or not 0. <= args.repeated_forward_turn_weight <= 1.):
+        parser.error("--repeated-forward-turn-weight requires expert DAgger supervision and a weight in [0, 1]")
     if args.gdn_lr is not None and (not math.isfinite(args.gdn_lr) or args.gdn_lr <= 0):
         parser.error("--gdn-lr must be positive and finite")
     if min(args.dev_steps, default=0) < 0:
@@ -322,6 +331,10 @@ def execute(args, process):
     saved_args = previous["args"] if previous is not None else {}
     if args.s2_index and args.supervision is None:
         args.supervision = saved_args.get("supervision", "expert")
+    if args.repeated_forward_turn_weight is None:
+        args.repeated_forward_turn_weight = saved_args.get("repeated_forward_turn_weight")
+    if args.repeated_forward_turn_weight is not None and (not args.s2_index or args.supervision != "expert"):
+        raise ValueError("Repeated forward-turn weighting requires expert DAgger supervision")
     if args.mega_batch_size is None:
         args.mega_batch_size = saved_args.get("mega_batch_size", 0)
     if previous is not None and args.mega_batch_size != saved_args.get("mega_batch_size", 0):
@@ -450,14 +463,16 @@ def execute(args, process):
             return initial_calibration
         if args.fixed_calibration:
             return json.loads(args.fixed_calibration.read_text())
-        scale = resolve_floor_scale(args.drift_floor_scale, None)
-        logger.info("Calibrating drift floors episodes=%d max_steps=%d scale=%g",
-                    len(calib_set), args.calibration_steps, scale)
-        return calibrate(model, serializer, args.data_root, calib_set, index_sha,
-                         args.calibration_steps, encoding, args.drift_batch, scale)
 
     started = time.monotonic()
-    calibration = process.primary_call(prepare_calibration)
+    if previous is not None or args.init_checkpoint or args.fixed_calibration:
+        calibration = process.primary_call(prepare_calibration)
+    else:
+        scale = resolve_floor_scale(args.drift_floor_scale, None)
+        logger.info("Calibrating drift floors on %d episodes across %d GPUs, max_steps=%d scale=%g",
+                    len(calib_set), process.world_size, args.calibration_steps, scale)
+        calibration = calibrate(model, serializer, args.data_root, calib_set, index_sha,
+                                args.calibration_steps, encoding, args.drift_batch, scale, process=process)
     logger.info("Calibration ready in %.1fs", time.monotonic() - started)
     args.drift_floor_scale = resolve_floor_scale(args.drift_floor_scale, calibration)
     if not args.init_checkpoint:
@@ -481,7 +496,7 @@ def execute(args, process):
     # Store the resolved number of updates so equivalent --epochs and --updates can share a checkpoint.
     mutable = {"out", "export", "epochs", "stop_after", "resume", "resume_from",
                "save_every", "export_every", "eval_every", "profile", "snapshot_steps", "dev_steps",
-               "health_check"} | GPU_LAUNCH_VALUES
+               "health_check", "skip_post_training_dev"} | GPU_LAUNCH_VALUES
     requested_run = dict(
         version=2, torch=str(torch.__version__), gpu=torch.cuda.get_device_name(process.device),
         args={k: v if not isinstance(v, Path) else str(v.resolve()) for k, v in vars(args).items()
@@ -496,6 +511,8 @@ def execute(args, process):
         requested_run["dagger_index"] = manifest["dagger"]
     else:
         del requested_run["args"]["s2_index"], requested_run["args"]["supervision"]
+    if args.repeated_forward_turn_weight is None:
+        del requested_run["args"]["repeated_forward_turn_weight"]
     if args.gdn_lr is None:
         del requested_run["args"]["gdn_lr"]
     if args.native_parameters == "lora":
@@ -587,14 +604,29 @@ def execute(args, process):
         logger.info("DAgger train probe %s", requested_online_probe)
 
     def report_dev(step):
-        if dev_probe:
-            started = time.monotonic()
-            logger.info("Step %d evaluating %d dev episodes", step, len(dev_probe))
-            result, _ = accuracy(model, ((ep, get_sequence(ep)) for ep in dev_probe),
-                                 "sparse", args.drift_batch)
+        if not dev_probe:
+            return
+        started = time.monotonic()
+        if process.primary:
+            logger.info("Step %d evaluating %d dev episodes across %d GPUs", step, len(dev_probe), process.world_size)
+        result, _ = evaluate_accuracy(process, model, dev_probe, get_sequence, "sparse", args.drift_batch)
+        drift = step in (200, 400, 600)
+        if drift:
+            panel = calibration_episodes(calib_set, min(8, len(calib_set)), args.seed)
+            if process.primary:
+                logger.info("Step %d checking drift on %d calibration episodes across %d GPUs",
+                            step, len(panel), process.world_size)
+            norms = collect_norms(model, serializer, args.data_root, panel, args.calibration_steps,
+                                  encoding, args.drift_batch, process=process)
+        online_result = None
+        if online_probe and step in args.dev_steps:
+            online_result, _ = evaluate_accuracy(process, model, online_probe, get_sequence, args.attention,
+                                                 args.drift_batch, supervision=args.supervision, serializer=serializer)
+
+        def write_report():
             report = dict(step=step, episodes=[ep.uid for ep in dev_probe],
                           by_dataset=result.pop("by_dataset"), metrics=result)
-            if step in (200, 400, 600):
+            if drift:
                 for dataset, stats in report["by_dataset"].items():
                     stop = stats["per_action"]["STOP"]
                     logger.info("dev step %d %s STOP %d/%d", step, dataset, stop["correct"], stop["count"])
@@ -603,22 +635,18 @@ def execute(args, process):
                     if report["persistent_zero_stop"]:
                         logger.warning("Zero STOP hits at steps 200/400/600 for %s",
                                        report["persistent_zero_stop"])
-                panel = calibration_episodes(calib_set, min(8, len(calib_set)), args.seed)
-                logger.info("Step %d checking drift on %d calibration episodes", step, len(panel))
-                norms = collect_norms(model, serializer, args.data_root, panel, args.calibration_steps,
-                                      encoding, args.drift_batch)
                 distribution = summarize_norms(norms, calibration["floors"])
                 name = f"drift_step_{step:06d}.json"
                 atomic_json(args.out / name, dict(episodes=[ep.uid for ep in panel], distribution=distribution))
                 report["drift"] = drift_alerts(distribution, name)
-            if online_probe and step in args.dev_steps:
-                online_result, _ = accuracy(model, ((ep, get_sequence(ep)) for ep in online_probe), args.attention,
-                                            args.drift_batch, supervision=args.supervision, serializer=serializer)
+            if online_result is not None:
                 report["online_train_probe"] = dict(episodes=[ep.uid for ep in online_probe], metrics=online_result)
             path = args.out / f"dev_step_{step:06d}.json"
             atomic_json(path, report)
             logger.info("dev step %d loss=%.4f accuracy=%.3f took=%.1fs report=%s",
                         step, result["loss"], result["action_accuracy"], time.monotonic() - started, path)
+
+        process.primary_call(write_report)
 
     def publish(path, step):
         started = time.monotonic()
@@ -646,61 +674,74 @@ def execute(args, process):
             shutil.rmtree(old)
 
     if not args.resume and (args.eval_every or 0 in args.dev_steps):
-        process.primary_call(report_dev, 0)
+        report_dev(0)
     step = train(model, adapters, parameters, sampler, run, args, get_sequence, snapshot, report_dev,
-                 process, native=native, groups=groups, geometry=geometry, prefetch=prefetch, serializer=serializer)
-    process.close()
+                 process, native=native, groups=groups, geometry=geometry, prefetch=prefetch, serializer=serializer,
+                 distributed_dev=True)
     logger.info("Training loop closed at step %d/%d", step, args.updates)
-    if not process.primary:
-        return
     if step < args.updates:
         logger.info("Training saved at step %d. Resume with --resume.", step)
         return
 
-    publish(args.export, step)
+    process.primary_call(publish, args.export, step)
     probe = shortest(train_set, min(8, len(train_set)), args.seed)
-    before, premerge_tokens = accuracy(model, ((ep, get_sequence(ep)) for ep in probe),
-                                      args.attention, args.drift_batch)
+    before, premerge_tokens = evaluate_accuracy(process, model, probe, get_sequence, args.attention,
+                                               args.drift_batch, return_predictions=True)
     del model, adapters, parameters, cache, native, groups
     torch.cuda.empty_cache()
     logger.info("Strictly reloading exported checkpoint %s", args.export)
     loaded, serializer = load_checkpoint(args.export, str(args.base_model), device=process.device.index)
-    after, merged_tokens = accuracy(loaded, ((ep, encode_episode(loaded, serializer, args.data_root,
-                                                                ep, **encoding)) for ep in probe),
-                                    args.attention, args.drift_batch)
-    logger.info("Strict reload verified at %s", args.export)
-    matches = premerge_tokens.eq(merged_tokens)
-    lengths = [len(serializer.action_ids[HABITAT_IDS.index(action)])
-               for ep in probe for action in ep.actions]
-    responses = [bool(tokens.all()) for tokens in matches.split(lengths)]
-    metrics = [json.loads(line) for line in (args.out / "training_metrics.jsonl").open()]
-    seconds = sum(row["seconds"] for row in metrics)
-    report = dict(step=step, train_probe=before, merged_train_probe=after, strict_load=True,
-                  shared_text_weights=shared_text_weights(loaded),
-                  merge_top_token_agreement=float(matches.float().mean()),
-                  merge_action_response_agreement=sum(responses) / len(responses),
-                  supervised_actions=sum(row["supervised_actions"] for row in metrics),
-                  train_seconds=seconds, peak_allocated_gib=max(row["peak_allocated_gib"] for row in metrics),
-                  peak_reserved_gib=max(row["peak_reserved_gib"] for row in metrics))
-    report["actions_per_second"] = report["supervised_actions"] / seconds
+    def encode_export(episode):
+        return encode_episode(loaded, serializer, args.data_root, episode, **encoding)
+
+    after, merged_tokens = evaluate_accuracy(process, loaded, probe, encode_export, args.attention,
+                                             args.drift_batch, return_predictions=True)
     verification = args.out / "verification.json"
-    atomic_json(verification, report)
-    if dev_set:
-        logger.info("Evaluating exported checkpoint on %d dev episodes", len(dev_set))
-        report["dev"], _ = accuracy(
-            loaded, ((ep, encode_episode(loaded, serializer, args.data_root, ep, **encoding))
-                     for ep in dev_set), "sparse", args.drift_batch, progress_total=len(dev_set))
+
+    def verify_export():
+        logger.info("Strict reload verified at %s on %d GPUs", args.export, process.world_size)
+        matches = premerge_tokens.eq(merged_tokens)
+        lengths = [len(serializer.action_ids[HABITAT_IDS.index(action)])
+                   for ep in probe for action in ep.actions]
+        responses = [bool(tokens.all()) for tokens in matches.split(lengths)]
+        metrics = [json.loads(line) for line in (args.out / "training_metrics.jsonl").open()]
+        seconds = sum(row["seconds"] for row in metrics)
+        report = dict(step=step, train_probe=before, merged_train_probe=after, strict_load=True,
+                      shared_text_weights=shared_text_weights(loaded),
+                      merge_top_token_agreement=float(matches.float().mean()),
+                      merge_action_response_agreement=sum(responses) / len(responses),
+                      supervised_actions=sum(row["supervised_actions"] for row in metrics),
+                      train_seconds=seconds, peak_allocated_gib=max(row["peak_allocated_gib"] for row in metrics),
+                      peak_reserved_gib=max(row["peak_reserved_gib"] for row in metrics))
+        report["actions_per_second"] = report["supervised_actions"] / seconds
         atomic_json(verification, report)
+        return report
+
+    report = process.primary_call(verify_export)
+    if dev_set and not args.skip_post_training_dev:
+        if process.primary:
+            logger.info("Evaluating exported checkpoint on %d dev episodes across %d GPUs",
+                        len(dev_set), process.world_size)
+        report["dev"], _ = evaluate_accuracy(process, loaded, dev_set, encode_export, "sparse",
+                                            args.drift_batch, progress=True)
+        process.primary_call(atomic_json, verification, report)
     if not args.smoke:
-        logger.info("Checking exported checkpoint drift on %d calibration episodes", len(calib_set))
+        if process.primary:
+            logger.info("Checking exported checkpoint drift on %d calibration episodes across %d GPUs",
+                        len(calib_set), process.world_size)
         post = collect_norms(loaded, serializer, args.data_root, calib_set, args.calibration_steps,
-                             encoding, args.drift_batch)
-        distribution = summarize_norms(post, calibration["floors"])
-        name = "post_training_drift.json"
-        atomic_json(args.out / name, distribution)
-        report["post_training_drift"] = drift_alerts(distribution, name)
-        atomic_json(verification, report)
-    logger.info("Final verification saved to %s\n%s", verification, json.dumps(report, indent=2))
+                             encoding, args.drift_batch, process=process)
+
+        def write_drift():
+            distribution = summarize_norms(post, calibration["floors"])
+            name = "post_training_drift.json"
+            atomic_json(args.out / name, distribution)
+            report["post_training_drift"] = drift_alerts(distribution, name)
+            atomic_json(verification, report)
+
+        process.primary_call(write_drift)
+    if process.primary:
+        logger.info("Final verification saved to %s\n%s", verification, json.dumps(report, indent=2))
 
 
 def preflight_launch(args, argv, log_dir):

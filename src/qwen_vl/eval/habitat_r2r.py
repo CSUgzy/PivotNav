@@ -115,6 +115,12 @@ class ModelProcess:
         return self.call(operation='dagger_step', episode_uid=uid, step_id=step,
                          expert_action=expert_action, takeover_active=takeover_active, **self.frame(rgb))
 
+    def dagger_propose(self, uid, step, rgb):
+        return self.call(operation="dagger_propose", episode_uid=uid, step_id=step, **self.frame(rgb))
+
+    def dagger_commit(self, uid, step, executed_action):
+        return self.call(operation="dagger_commit", episode_uid=uid, step_id=step, executed_action=executed_action)
+
     def snapshot(self, uid, name):
         return self.call(operation='snapshot', episode_uid=uid, name=name)
 

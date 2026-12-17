@@ -133,3 +133,32 @@ def test_resume_detects_changed_index_rows_and_episode(sources):
     rows.write_bytes(rows.read_bytes() + b" ")
     with pytest.raises(ValueError, match="provenance digest"):
         load_dagger_index(out)
+
+
+def test_complementary_mix_reuses_exact_source_and_derives_stop(sources):
+    parent, collection, out, serializer = sources
+    contract_path = collection / "contract.json"
+    contract = json.loads(contract_path.read_text())
+    write(contract_path, contract | {"takeover_mode": "paper"})
+    findings = {}
+    for uid in ("0", "1"):
+        path = collection / "r2r" / uid / "episode.json"
+        raw = json.loads(path.read_text())
+        raw["actions"][0]["proposed_action"] = 0
+        keep = uid == "0"
+        raw["raw_rollout_metrics"] = {"keep": keep}
+        write(path, raw)
+        findings[f"r2r:train:{uid}"] = dict(keep=keep, stop_step=0 if keep else None,
+                                           raw_episode_sha256=sha256(path))
+    corrections = out.parent / "corrections.json"
+    write(corrections, dict(status="go", collection_sha256=sha256(contract_path), episodes=findings))
+    build_dagger_index(parent, collection, None, 429, out, serializer, corrections=corrections)
+    index, episodes = load_dagger_index(out)
+    assert index["dagger"]["mix_policy"] == "complementary_by_source_uid"
+    assert set(index["split"]["train"]) == {"dagger/r2r/train/0", "r2r:train:1"}
+    corrected = episodes["dagger/r2r/train/0"]
+    assert corrected.actions == corrected.expert_actions == corrected.proposed_actions == (0,)
+    assert corrected.frames == ("0000.png",)
+    path = collection / "r2r/0/episode.json"
+    assert len(json.loads(path.read_text())["actions"]) == 2
+    assert sha256(path) == findings["r2r:train:0"]["raw_episode_sha256"]

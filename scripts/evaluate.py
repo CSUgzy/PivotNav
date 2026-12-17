@@ -208,9 +208,9 @@ def evaluator_command(args, dataset, config, data_template, episode_list, out_di
     return cmd
 
 
-def child_env(gpu, workers_per_gpu=1):
+def child_env(gpu, workers_per_gpu=1, *, source=None):
     env = dict(os.environ)
-    path = [str(ROOT / 'src'), str(ROOT / 'third_party')]
+    path = [str(source or ROOT / 'src'), str(ROOT / 'third_party')]
     if env.get('PYTHONPATH'):
         path.append(env['PYTHONPATH'])
     env.update(CUDA_VISIBLE_DEVICES=str(gpu), PYTHONPATH=os.pathsep.join(path),
@@ -254,7 +254,8 @@ def run_jobs(args, jobs):
                 episode = release_fatal_record(job['dir'])
                 log(f"{job['name']}: model process failed on episode {episode}; retrying it")
             handle = open(job['log'], 'a')
-            proc = subprocess.Popen(job['cmd'], cwd=ROOT, env=child_env(slot[0], args.workers_per_gpu),
+            env = child_env(slot[0], args.workers_per_gpu, source=getattr(args, 'evaluator_source', None))
+            proc = subprocess.Popen(job['cmd'], cwd=ROOT, env=env,
                                     stdout=subprocess.PIPE if stream else handle, stderr=subprocess.STDOUT,
                                     text=stream, errors='replace' if stream else None)
             relay = None

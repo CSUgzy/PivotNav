@@ -58,6 +58,45 @@ def test_route_terminal_recovery_and_hard_distance_boundary(route):
         blocked.action(pos, 2.5)
 
 
+def test_paper_waypoint_arrival_reanchors_dense_progress_after_shortcut(route):
+    reference = [point(0), point(0, 14), point(2, 14), point(2), point(8)]
+    dense = route(reference=reference)
+    env = SimpleNamespace(sim=SimpleNamespace(follower=dense.follower))
+    expert = collector.PaperRouteExpert(env, "rxr", [reference[i] for i in (0, 3, 4)],
+                                        dense, ExpertRouteUnavailable)
+    action, _, progress = expert.action(point(2), 6.)
+    assert action == 1
+    assert expert.waypoint == 2
+    assert dense.distance_along == pytest.approx(30.)
+    assert progress == pytest.approx(30 / 36)
+    assert expert.audit["local_residual_m"] == pytest.approx(0.)
+    assert expert.audit["waypoints_reached"][0]["dense_ahead_m"] == pytest.approx(30.)
+
+
+def test_paper_waypoint_extra_jump_requires_close_arrival(route):
+    reference = [point(0), point(2), point(2, 10), point(3, 10), point(3), point(12)]
+    dense = route(reference=reference)
+    env = SimpleNamespace(sim=SimpleNamespace(follower=dense.follower))
+    expert = collector.PaperRouteExpert(env, "rxr", [reference[i] for i in (0, 1, 4, 5)],
+                                        dense, ExpertRouteUnavailable)
+    expert.action(point(2), 10.)
+    assert [r["index"] for r in expert.audit["waypoints_reached"]] == [1]
+    assert expert.waypoint == 2
+    expert.action(point(2), 10.)
+    assert [r["index"] for r in expert.audit["waypoints_reached"]] == [2]
+    assert dense.distance_along >= expert.waypoint_arcs[2]
+
+
+def test_paper_waypoint_rejects_another_floor(route):
+    reference = [point(0), np.array([2., .8, 0.]), point(8)]
+    dense = route(reference=reference, geodesic=lambda *_: .1)
+    env = SimpleNamespace(sim=SimpleNamespace(follower=dense.follower))
+    expert = collector.PaperRouteExpert(env, "rxr", reference, dense, ExpertRouteUnavailable)
+    expert.action(point(2), 6.)
+    assert not expert.audit["waypoints_reached"]
+    assert expert.waypoint == 1
+
+
 def test_route_downstream_reentry_needs_two_moving_observations(route):
     expert = route(position=4.0)
     observations = [point(4.0), point(4.5, 2), point(6, 2), point(8, .2)]
@@ -183,6 +222,88 @@ def test_rxr_v4_does_not_relocate_across_a_nearby_loop(route):
     assert not expert.audit["relocated"]
 
 
+def test_rxr_v4_terminal_follower_stop_requires_both_targets_and_safe_geometry(route):
+    cls = collector.RxRRouteExpertV4
+    terminal = point(8)
+    goal = point(8, .05)
+    position = point(7.8)
+    expert = route(cls, [point(0), terminal], position=6.78, action=0)
+    expert.goals = (goal,)
+    action, _, progress = expert.action(position, .21)
+    assert (action, expert.audit["source"]) == (0, "terminal_follower_stop")
+    assert progress < .85
+
+    expert.follower.get_next_action = lambda target: 1 if target is goal else 0
+    assert expert.action(position, .21)[0] == 1
+    assert expert.audit["source"] == "goal_fallback"
+
+    expert.follower.get_next_action = lambda _: 0
+    with pytest.raises(ExpertRouteUnavailable):
+        expert.action(position, .36)
+    expert.goals = (np.array([8., .5, 0.]),)
+    with pytest.raises(ExpertRouteUnavailable):
+        expert.action(position, .21)
+
+    loop = route(cls, [point(0), point(10), point(10, 3), point(8, 3), terminal],
+                 position=17., action=0)
+    assert loop.terminal_goal(position, .21, len(loop.reference) - 1, True) is None
+
+
+def test_event_takeover_uses_policy_only_same_turn_streaks():
+    event = collector.EventTakeover("r2r", 4, 24)
+    for step, teacher in enumerate((2, 2, 3, 3, 3, 3)):
+        assert event.begin_step(step, 2., 1., 0.) == "none"
+        flags = {"expert": step == 2}
+        event.observe(step, 1, teacher, flags, .25, 2.)
+    assert event.begin_step(6, 2., 1., 0.) == "turn_streak"
+    assert event.active["start_step"] == 6
+
+
+def test_event_takeover_blockage_and_off_route():
+    blocked = collector.EventTakeover("r2r", 4, 24)
+    blocked.observe(0, 1, 1, {}, .099, 2.)
+    assert blocked.begin_step(1, 2., 0., .05) == "blocked_forward"
+
+    for dataset in ("r2r", "rxr"):
+        event = collector.EventTakeover(dataset, 4, 24)
+        for step in range(3):
+            assert event.begin_step(step, 1.6, 1., 0.) == "none"
+            event.observe(step, 1, 1, {}, .10, 1.6)
+        assert event.begin_step(3, 1.6, 1., 0.) == ("off_route" if dataset == "rxr" else "none")
+
+
+def test_event_takeover_accumulates_forward_and_checks_post_action_rxr_residual():
+    event = collector.EventTakeover("rxr", 4, 24)
+    for step, action in enumerate((1, 2, 1, 2, 1, 1)):
+        assert event.begin_step(step, 1.05, 0., .05) == "random"
+        event.observe(step, action, action, {"expert": True}, .15 if action == 1 else 0., 1.05)
+    assert event.begin_step(6, 1., 0., .05) == "none"
+    assert event.blocks[0]["exit_reason"] == "recovered_forward"
+    assert event.blocks[0]["length"] == 6
+    assert event.blocks[0]["effective_forward_steps"] == 4
+    assert (event.turn_streak, event.off_route_streak, event.blocked) == (0, 0, False)
+
+
+@pytest.mark.parametrize(("stop", "expected_length", "reason"), [(False, 24, "max_steps"), (True, 1, "stop")])
+def test_event_takeover_hard_cap_and_terminal_stop(stop, expected_length, reason):
+    event = collector.EventTakeover("rxr", 4, 24)
+    for step in range(expected_length):
+        assert event.begin_step(step, .1, 0., .05) == "random"
+        action = 0 if stop else 2
+        event.observe(step, action, action, {"expert": True}, 0., .1)
+    assert event.active is None and event.blocks[0]["exit_reason"] == reason
+    assert event.blocks[0]["length"] == expected_length
+
+
+def test_release_recurrence_tracks_same_trigger_and_censors_short_tails():
+    blocks = [dict(trigger="blocked_forward", end_step=5, start_step=1, exit_reason="recovered_forward"),
+              dict(trigger="turn_streak", end_step=9, start_step=6, exit_reason="recovered_forward"),
+              dict(trigger="blocked_forward", end_step=16, start_step=12, exit_reason="recovered_forward")]
+    assert collector.release_recurrence(blocks, 18) == {
+        "4": {"recur": 0, "observed": 2}, "8": {"recur": 1, "observed": 2},
+    }
+
+
 def test_response_fork_owns_pending_scores():
     memory = object.__new__(MemoryState)
     memory.scorers = {0: SimpleNamespace(pending=[])}
@@ -200,6 +321,7 @@ class StubSession(StreamSession):
         self.episode_uid = "sample"
         self.next_step = self.memory_step = 0
         self.last_result = self.last_request = None
+        self.pending_proposal = None
         self.valid, self.busy, self.fast, self.report_frames = True, False, False, True
         self.positions = SimpleNamespace(logical_token_count=0, mrope_cursor=0)
         self.memory = SimpleNamespace(running={"layer": SimpleNamespace(frame_sources=np.array([1, 2]))},
@@ -315,6 +437,56 @@ def test_model_process_dagger_step_copies_frame_once(monkeypatch):
                           takeover_active=True, rgb_shared=True)
 
 
+def test_two_phase_commit_matches_advance(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    proposed, executed = [2, 0, 1, 3, None], [1, 3, 1, 3, 0]
+    baseline, candidate = [StubSession(proposed, noncanonical_steps=(3,)) for _ in range(2)]
+    for step, (student, action) in enumerate(zip(proposed, executed)):
+        frame = np.array([step], dtype=np.uint8)
+        previous = candidate.tokens.copy()
+        reply = candidate.dagger_propose("sample", step, frame)
+        assert reply["proposed_action"] == student
+        assert candidate.dagger_propose("sample", step, frame) == reply
+        assert candidate.next_step == step and candidate.tokens == previous
+        with pytest.raises(ValueError, match="awaiting commit"):
+            candidate.advance("sample", step, frame, action)
+        with pytest.raises(ValueError, match="Conflicting retry"):
+            candidate.dagger_propose("sample", step, frame + 1)
+        result = candidate.dagger_commit("sample", step, action)
+        expected = baseline.advance("sample", step, frame, action)
+        assert result["response_token_ids"] == expected["response_token_ids"]
+        assert result["reused_proposal"] is (step == 2)
+        assert candidate.tokens == baseline.tokens
+        assert candidate.positions == baseline.positions
+        assert candidate.dagger_commit("sample", step, action) == result
+    assert candidate.reads == len(proposed)
+
+
+def test_paper_error_accumulates_across_matches_and_waypoints():
+    state = collector.PaperTakeover("rxr", gt_steps=10, waypoint_count=3)
+    for waypoint, proposed in enumerate((2, 1, 2, 1, 2), start=1):
+        decision = state.decide(proposed, 1, 8., .4, waypoint, False)
+        assert not decision["force_expert"]
+    assert state.accumulated_error == 3
+    assert not state.decide(2, 1, 8., .4, 5, False)["force_expert"]
+    assert state.decide(2, 1, 8., .4, 5, False)["force_expert"]
+    assert state.decide(3, 1, 8., .4, 5, False)["accumulated_error"] == 0
+    released = state.decide(1, 1, 8., .4, 6, False)
+    assert not released["force_expert"] and not released["model_success"]
+
+
+def test_paper_stop_guard_and_near_goal_override():
+    state = collector.PaperTakeover("rxr", 100, 2)
+    guarded = state.decide(0, 1, 2., .79, 1, False)
+    assert guarded["rxr_progress_guard_triggered"] and not guarded["janus_premature_stop"]
+    assert guarded["force_expert"]
+    override = state.decide(0, 1, 2., .80, 2, True)
+    assert override["autonomous_proposal"] and override["interventions"]["near_goal_stop"]
+    assert override["executed_action"] == 1
+    assert not override["model_success"]
+    assert state.decide(0, 1, 3., .90, 2, True)["janus_premature_stop"]
+
+
 def test_rollout_physical_cap_and_early_stop():
     class Environment:
         sim = SimpleNamespace(get_agent_state=lambda: SimpleNamespace(position=point(0)))
@@ -389,7 +561,8 @@ def test_collection_restarts_failed_worker_and_commits_once(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(not os.environ.get("GLANCENAV_DAGGER_CHECKPOINT"), reason="opt-in exact H200 integration")
-def test_real_exact_state_matches_probe_advance():
+@pytest.mark.parametrize("two_phase", (False, True))
+def test_real_exact_state_matches_probe_advance(two_phase):
     from qwen_vl.data.sft_index import load_index, open_frame
     from qwen_vl.runtime import load_checkpoint
 
@@ -428,10 +601,19 @@ def test_real_exact_state_matches_probe_advance():
                 raise
             expected = None
         action = expert if expected is None or takeover or (expert == 0 and expected != 0) else expected
+        if two_phase and step % 3 == 0 and expected is not None:
+            action = next(value for value in (1, 2, 3) if value != expected)
+        elif two_phase and step % 3 == 1 and expected is not None:
+            action = expected
         committed = baseline.advance(episode.uid, step, frame, action)
         proposed_tokens.clear()
         written.clear()
-        actual = candidate.dagger_step(episode.uid, step, frame, expert, takeover)
+        if two_phase:
+            proposal = candidate.dagger_propose(episode.uid, step, frame)
+            assert proposal["proposed_action"] == expected
+            actual = candidate.dagger_commit(episode.uid, step, action) | proposal
+        else:
+            actual = candidate.dagger_step(episode.uid, step, frame, expert, takeover)
         if expected == action and proposed_tokens == committed["response_token_ids"]:
             assert written == proposed_tokens
             reused += 1

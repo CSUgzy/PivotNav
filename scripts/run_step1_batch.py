@@ -126,6 +126,7 @@ def evaluate_snapshot(args, arm, panel, checkpoint, *, frame_selector="checkpoin
         out = args.out / arm / "dev_exact" / dataset
         launch = stage0.evaluation_args(args, dataset, checkpoint, out)
         launch.stream_worker_logs = True
+        launch.evaluator_source = getattr(args, "evaluator_source", None)
         launch.frame_selector = frame_selector
         launch.report_frames = report_frames
         ids = [row["episode_id"] for row in cohort["episodes"]]

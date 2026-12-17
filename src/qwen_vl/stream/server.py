@@ -85,7 +85,10 @@ def serve(args, shared_rgb):
                     else:
                         session.restore(uid, request["step_id"], name)
                     response = {"status": "ok"}
-                elif request["operation"] in ("observe", "advance", "probe", "dagger_step"):
+                elif request["operation"] == "dagger_commit":
+                    response = session.dagger_commit(request["episode_uid"], request["step_id"],
+                                                     request["executed_action"])
+                elif request["operation"] in ("observe", "advance", "probe", "dagger_step", "dagger_propose"):
                     uid, step = request["episode_uid"], request["step_id"]
                     note = request.get("note")
                     with decode_rgb(request, shared_rgb) as rgb:
@@ -94,6 +97,8 @@ def serve(args, shared_rgb):
                         elif request["operation"] == "dagger_step":
                             response = session.dagger_step(uid, step, rgb, request["expert_action"],
                                                            request["takeover_active"])
+                        elif request["operation"] == "dagger_propose":
+                            response = session.dagger_propose(uid, step, rgb)
                         elif request["operation"] == "probe":
                             response = session.probe(uid, step, rgb, note=note,
                                                      include_logits=request.get("include_logits", False),

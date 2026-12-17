@@ -30,6 +30,14 @@ class SessionState:
                             copy(self.positions), self.memory_step)
 
 
+@dataclass
+class DaggerProposal:
+    request: tuple
+    observed: SessionState
+    decoded: SessionState | None
+    result: dict
+
+
 class StreamSession:
     memory = None
     position_ledger = PositionLedger
@@ -44,6 +52,7 @@ class StreamSession:
         self.frame_selection = frame_selection(self.cfg, frame_selector)
         self.report_frames = report_frames
         self.observation_positions = None
+        self.pending_proposal = None
 
     @torch.inference_mode()
     def reset(self, episode_uid, instruction):
@@ -55,6 +64,7 @@ class StreamSession:
         self.memory_step = 0
         self.last_result = None
         self.last_request = None
+        self.pending_proposal = None
         self.snapshots = {}
         self.model.backbone.model.rope_deltas = None
         self.busy = False
@@ -131,9 +141,11 @@ class StreamSession:
         # EOS/separator).
         self.memory.promote(self.cache, step_id)
 
-    def _check_session(self, episode_uid):
+    def _check_session(self, episode_uid, *, allow_proposal=False):
         if not self.valid or self.busy or episode_uid != self.episode_uid:
             raise ValueError("Invalid, busy, or mismatched session")
+        if self.pending_proposal is not None and not allow_proposal:
+            raise ValueError("A DAgger proposal is awaiting commit")
 
     def _state(self):
         return SessionState(self.cache, self.memory, self.positions, self.memory_step)
@@ -296,6 +308,88 @@ class StreamSession:
         if type(takeover_active) is not bool:
             raise ValueError("DAgger takeover flag must be boolean")
         return self._step(episode_uid, step_id, rgb, None, None, dagger=(expert_action, takeover_active))
+
+    @torch.inference_mode()
+    def dagger_propose(self, episode_uid, step_id, rgb):
+        self._check_session(episode_uid, allow_proposal=True)
+        if self.fast or type(step_id) is not int or step_id != self.next_step:
+            raise ValueError("DAgger proposal requires the next exact streaming step")
+        request = step_id, hashlib.sha256(rgb.tobytes()).digest()
+        if self.pending_proposal is not None:
+            if request != self.pending_proposal.request:
+                raise ValueError("Conflicting retry for pending proposal")
+            return self.pending_proposal.result
+        committed = self._state()
+        self.busy = True
+        try:
+            self._load_state(SessionState(fork_stream_cache(self.cache), self.memory.clone(),
+                                          copy(self.positions), self.memory_step))
+            hidden = self._read_observation(rgb, None)
+            observed = self._state()
+            proposed, decoded, error = None, None, None
+            try:
+                self._load_state(observed.fork_response())
+                cls, tokens, _ = self._decode_action(hidden)
+                proposed = HABITAT_IDS[cls]
+                if tokens == self.serializer.action_ids[cls]:
+                    decoded = self._state()
+            except ValueError as exc:
+                if not invalid_policy_response(exc):
+                    raise
+                error = str(exc)
+            result = dict(status="ok", episode_uid=episode_uid, step_id=step_id,
+                          proposed_action=proposed, model_error=error, rgb_sha256=request[1].hex())
+            self.pending_proposal = DaggerProposal(request, observed, decoded, result)
+            return result
+        finally:
+            self._load_state(committed)
+            self.busy = False
+
+    @torch.inference_mode()
+    def dagger_commit(self, episode_uid, step_id, executed_action):
+        self._check_session(episode_uid, allow_proposal=True)
+        if type(executed_action) is not int or executed_action not in HABITAT_IDS:
+            raise ValueError("Invalid executed Habitat action")
+        request = ("dagger_commit", step_id, executed_action)
+        if type(step_id) is not int:
+            raise ValueError("Invalid DAgger commit step")
+        if step_id == self.next_step - 1 and request == self.last_request:
+            return self.last_result
+        proposal = self.pending_proposal
+        if proposal is None or step_id != self.next_step:
+            raise ValueError("No pending DAgger proposal for this step")
+        committed = self._state()
+        self.busy = True
+        try:
+            cls = HABITAT_IDS.index(executed_action)
+            tokens = self.serializer.action_ids[cls]
+            reuse = executed_action == proposal.result["proposed_action"] and proposal.decoded is not None
+            state = proposal.decoded if reuse else proposal.observed
+            self._load_state(state.fork_response())
+            if not reuse:
+                for token in tokens:
+                    self._write_response_token(token)
+            self.memory.close_group(self.positions.logical_token_count)
+            torch.cuda.synchronize()
+            result = action_result(cls, status="ok", episode_uid=episode_uid, step_id=step_id,
+                                   response_token_ids=tokens, response_text=ACTIONS[cls],
+                                   reused_proposal=reuse, rgb_sha256=proposal.result["rgb_sha256"],
+                                   logical_tokens=self.positions.logical_token_count,
+                                   mrope_cursor=self.positions.mrope_cursor,
+                                   retained_kv_tokens=kv_length(self.cache))
+            if self.report_frames:
+                result["retained_frames"] = {str(layer): bank.frame_sources.tolist()
+                                             for layer, bank in self.memory.running.items()}
+            self.last_request, self.last_result = request, result
+            self.next_step += 1
+            self.memory_step += 1
+            self.pending_proposal = None
+            return result
+        except Exception:
+            self._load_state(committed)
+            raise
+        finally:
+            self.busy = False
 
     def _dagger_action(self, hidden, expert, takeover):
         observed = self._state()

@@ -80,18 +80,38 @@ def calibration_episodes(episodes, count, seed, smoke=False):
     return selected
 
 
+def ordered_episode_results(process, local, episode_order):
+    shards = process.gather(local)
+    if process.primary:
+        rows = {uid: value for shard in shards for uid, value in shard}
+        return [rows[uid] for uid in episode_order]
+
+
 @torch.no_grad()
-def collect_norms(model, serializer, root, episodes, steps, encoding, drift_batch):
+def collect_norms(model, serializer, root, episodes, steps, encoding, drift_batch, *, process=None):
     model.eval()
-    samples = {str(gdn): [] for gdn, _ in model.memory_spec.scoring_pairs}
+    parallel = process is not None and process.world_size > 1
+    if parallel:
+        order = [ep.uid for ep in episodes]
+        episodes = local_episodes(episodes, process.rank, process.world_size)
+    rows = []
     for i, episode in enumerate(episodes, 1):
         sequence = encode_episode(model, serializer, root, episode, steps=steps, **encoding)
         norms = {}
         supervised_forward(model, sequence, norms=norms, drift_batch=drift_batch, return_logits=False)
-        for layer, values in norms.items():
-            samples[str(layer)].append(values)
+        rows.append((episode.uid, norms))
         if i % 8 == 0 or i == len(episodes):
             logger.info("Drift samples %d/%d", i, len(episodes))
+    if parallel:
+        norms_by_episode = ordered_episode_results(process, rows, order)
+        if not process.primary:
+            return None
+    else:
+        norms_by_episode = [norms for _, norms in rows]
+    samples = {str(gdn): [] for gdn, _ in model.memory_spec.scoring_pairs}
+    for norms in norms_by_episode:
+        for layer, values in norms.items():
+            samples[str(layer)].append(values)
     return samples
 
 
@@ -132,19 +152,24 @@ def resolve_floor_scale(requested, calibration):
 
 
 def calibrate(model, serializer, root, episodes, index_sha256, steps, encoding, drift_batch,
-              floor_scale=0.5):
-    samples = collect_norms(model, serializer, root, episodes, steps, encoding, drift_batch)
-    quantile = 0.05
-    p05 = {layer: float(np.quantile([x for row in rows for x in row], quantile))
-           for layer, rows in samples.items()}
-    floors = {layer: max(MIN_DRIFT_FLOOR, value * floor_scale) for layer, value in p05.items()}
-    return dict(rule="scaled linear quantile of pooled observation pre-state Frobenius norms",
-                version=2, floor_scale=floor_scale, raw_p05=p05,
-                quantile=quantile, minimum=MIN_DRIFT_FLOOR, bootstrap_floor=MIN_DRIFT_FLOOR,
-                index_sha256=index_sha256, episodes=[ep.uid for ep in episodes], max_steps=steps,
-                strata=[dict(uid=ep.uid, episode_steps=len(ep), sampled_steps=min(steps, len(ep)))
-                        for ep in episodes],
-                norms=samples, floors=floors, distribution=summarize_norms(samples, floors))
+              floor_scale=0.5, *, process=None):
+    options = {} if process is None else {"process": process}
+    samples = collect_norms(model, serializer, root, episodes, steps, encoding, drift_batch, **options)
+
+    def summarize():
+        quantile = 0.05
+        p05 = {layer: float(np.quantile([x for row in rows for x in row], quantile))
+               for layer, rows in samples.items()}
+        floors = {layer: max(MIN_DRIFT_FLOOR, value * floor_scale) for layer, value in p05.items()}
+        return dict(rule="scaled linear quantile of pooled observation pre-state Frobenius norms",
+                    version=2, floor_scale=floor_scale, raw_p05=p05,
+                    quantile=quantile, minimum=MIN_DRIFT_FLOOR, bootstrap_floor=MIN_DRIFT_FLOOR,
+                    index_sha256=index_sha256, episodes=[ep.uid for ep in episodes], max_steps=steps,
+                    strata=[dict(uid=ep.uid, episode_steps=len(ep), sampled_steps=min(steps, len(ep)))
+                            for ep in episodes],
+                    norms=samples, floors=floors, distribution=summarize_norms(samples, floors))
+
+    return summarize() if process is None else process.primary_call(summarize)
 
 
 def apply_calibration(model, calibration):
@@ -341,48 +366,66 @@ def persistent_zero_stop(out, current):
     return flagged
 
 
-def accuracy(model, sequences, backend, drift_batch=16, *, progress_total=None,
-             supervision=None, serializer=None):
+@torch.no_grad()
+def accuracy_rows(model, sequences, backend, drift_batch, *, progress_total,
+                  supervision, serializer, return_predictions):
     model.eval()
+    for index, (episode, sequence) in enumerate(sequences, 1):
+        actions = episode.actions[:len(sequence.groups)]
+        if supervision == "expert" and actions != episode.expert_actions[:len(actions)]:
+            from qwen_vl.training.dagger_forward import dagger_forward, dagger_losses, prepare_dagger
+
+            actions = episode.expert_actions[:len(actions)]
+            labels = prepare_dagger(model, serializer, sequence, episode.actions[:len(actions)], actions)
+            logits = dagger_forward(model, labels, backend, recompute=False)
+            losses = dagger_losses(logits, labels)
+            token_match = logits.argmax(-1).eq(labels.targets)
+            matches = [bool(part.all()) for part in token_match.split(labels.target_counts)]
+        else:
+            logits = supervised_forward(model, sequence, backend, drift_batch=drift_batch)
+            losses = action_losses(logits, sequence)
+            matches = exact_actions(logits, sequence)
+        disagreement = []
+        if supervision is not None:
+            disagreement = [(executed != expert, value)
+                            for executed, expert, value in zip(episode.actions, episode.expert_actions,
+                                                               losses.tolist())]
+        if supervision == "matched_expert":
+            mask = matched_expert_mask(episode)[:len(actions)]
+            loss, _ = matched_expert_loss(losses, mask)
+            actions = [action for action, keep in zip(actions, mask, strict=True) if keep]
+            matches = [match for match, keep in zip(matches, mask, strict=True) if keep]
+        else:
+            loss = losses.mean()
+        if progress_total and (index % 32 == 0 or index == progress_total):
+            logger.info("Dev episodes evaluated %d/%d", index, progress_total)
+        yield (episode.dataset, float(loss), actions, matches, disagreement,
+               logits.argmax(-1).cpu() if return_predictions else None)
+
+
+def summarize_accuracy(rows, supervision, return_predictions):
     groups, predictions = {}, []
     supervision_counts, supervision_loss = Counter(), Counter()
-    with torch.no_grad():
-        for index, (episode, sequence) in enumerate(sequences, 1):
-            actions = episode.actions[:len(sequence.groups)]
-            if supervision == "expert" and actions != episode.expert_actions[:len(actions)]:
-                from qwen_vl.training.dagger_forward import dagger_forward, dagger_losses, prepare_dagger
-
-                actions = episode.expert_actions[:len(actions)]
-                labels = prepare_dagger(model, serializer, sequence, episode.actions[:len(actions)], actions)
-                logits = dagger_forward(model, labels, backend, recompute=False)
-                losses = dagger_losses(logits, labels)
-                token_match = logits.argmax(-1).eq(labels.targets)
-                matches = [bool(part.all()) for part in token_match.split(labels.target_counts)]
-            else:
-                logits = supervised_forward(model, sequence, backend, drift_batch=drift_batch)
-                losses = action_losses(logits, sequence)
-                matches = exact_actions(logits, sequence)
-            loss = float(losses.mean())
-            if supervision is not None:
-                for executed, expert, value in zip(episode.actions, episode.expert_actions, losses.tolist()):
-                    supervision_counts[executed != expert] += 1
-                    supervision_loss[executed != expert] += value
-            for key in ("overall", episode.dataset):
-                if key not in groups:
-                    groups[key] = ([], Counter(), Counter())
-                losses, totals, correct = groups[key]
-                losses.append(loss)
-                totals.update(actions)
-                correct.update(action for action, matched in zip(actions, matches, strict=True) if matched)
-            predictions.append(logits.argmax(-1).cpu())
-            if progress_total and (index % 32 == 0 or index == progress_total):
-                logger.info("Dev episodes evaluated %d/%d", index, progress_total)
+    for dataset, loss, actions, matches, disagreement, tokens in rows:
+        for differs, value in disagreement:
+            supervision_counts[differs] += 1
+            supervision_loss[differs] += value
+        for key in ("overall", dataset):
+            if key not in groups:
+                groups[key] = ([], Counter(), Counter())
+            losses, totals, correct = groups[key]
+            losses.append(loss)
+            totals.update(actions)
+            correct.update(action for action, matched in zip(actions, matches, strict=True) if matched)
+        if return_predictions:
+            predictions.append(tokens)
     metrics = {}
     for key, (losses, totals, correct) in groups.items():
         per_action = {name: dict(correct=correct[action], count=totals[action],
                                  accuracy=correct[action] / totals[action] if totals[action] else None)
                       for name, action in zip(ACTIONS, HABITAT_IDS, strict=True)}
-        metrics[key] = dict(loss=sum(losses) / len(losses), action_accuracy=correct.total() / totals.total(),
+        total = totals.total()
+        metrics[key] = dict(loss=sum(losses) / len(losses), action_accuracy=correct.total() / total if total else None,
                             episodes=len(losses), per_action=per_action)
     overall = metrics.pop("overall")
     if supervision is not None:
@@ -391,7 +434,39 @@ def accuracy(model, sequences, backend, drift_batch=16, *, progress_total=None,
                                                 loss=supervision_loss[key] / supervision_counts[key]
                                                 if supervision_counts[key] else None)
                                       for key, name in ((False, "matching"), (True, "differing"))}
-    return overall | {"by_dataset": metrics}, torch.cat(predictions)
+    return overall | {"by_dataset": metrics}, torch.cat(predictions) if return_predictions else None
+
+
+def accuracy(model, sequences, backend, drift_batch=16, *, progress_total=None,
+             supervision=None, serializer=None):
+    rows = accuracy_rows(model, sequences, backend, drift_batch, progress_total=progress_total,
+                         supervision=supervision, serializer=serializer, return_predictions=True)
+    return summarize_accuracy(rows, supervision, True)
+
+
+def evaluate_accuracy(process, model, episodes, encode, backend, drift_batch, *,
+                      progress=False, supervision=None, serializer=None, return_predictions=False):
+    local = local_episodes(episodes, process.rank, process.world_size)
+    rows = accuracy_rows(
+        model, ((ep, encode(ep)) for ep in local), backend, drift_batch,
+        progress_total=len(local) if progress else None, supervision=supervision, serializer=serializer,
+        return_predictions=return_predictions)
+    if process.world_size == 1:
+        return summarize_accuracy(rows, supervision, return_predictions)
+    # Serialize flat token IDs so short export probes can be gathered without tensor storage.
+    results = []
+    for episode, row in zip(local, rows, strict=True):
+        results.append((episode.uid, (*row[:-1], row[-1].tolist() if return_predictions else None)))
+    ordered = ordered_episode_results(process, results, [ep.uid for ep in episodes])
+
+    def summarize():
+        restored = ((*row[:-1], torch.tensor(row[-1], dtype=torch.long)) for row in ordered)
+        metrics, tokens = summarize_accuracy(restored if return_predictions else ordered,
+                                              supervision, return_predictions)
+        return metrics, tokens.tolist() if return_predictions else None
+
+    metrics, tokens = process.primary_call(summarize)
+    return metrics, torch.tensor(tokens, dtype=torch.long) if return_predictions else None
 
 
 def geometry_gradient_report(path):
@@ -418,18 +493,59 @@ def episode_supervision(model, serializer, episode, sequence, args, **forward_ar
     return logits, action_losses(logits, sequence)
 
 
+def repeated_forward_turns(episode):
+    """Mark repeats of one turn label during uninterrupted policy-forward execution."""
+    previous = None
+    repeated = []
+    for executed, expert, interventions, takeover in zip(
+            episode.actions, episode.expert_actions, episode.interventions, episode.takeover_ids, strict=True):
+        policy_only = (interventions == "policy" if isinstance(interventions, str)
+                       else not any(interventions.values()))
+        direction = expert if executed == 1 and expert in (2, 3) and takeover is None and policy_only else None
+        repeated.append(direction is not None and direction == previous)
+        previous = direction
+    return repeated
+
+
+def repeated_turn_loss(per_action, episode, weight):
+    repeated = repeated_forward_turns(episode)
+    count = sum(repeated)
+    if not count:
+        return per_action.mean(), count
+    weights = torch.ones_like(per_action).masked_fill(per_action.new_tensor(repeated, dtype=torch.bool), weight)
+    return (per_action * weights).sum() / weights.sum(), count
+
+
+def matched_expert_mask(episode):
+    if not getattr(episode, "frame_root", None):
+        return (True,) * len(episode.actions)
+    return tuple(executed == expert for executed, expert in
+                 zip(episode.actions, episode.expert_actions, strict=True))
+
+
+def matched_expert_loss(per_action, mask):
+    supervised = sum(mask)
+    if supervised == per_action.numel() and supervised:
+        return per_action.mean(), supervised
+    keep = per_action.new_tensor(mask, dtype=torch.bool)
+    return per_action.masked_fill(~keep, 0).sum() / max(supervised, 1), supervised
+
+
 def should_run_dev(step, updates, periodic, explicit=()):
     return (step in explicit
             or bool(periodic and (0 < step < updates and step % periodic == 0 or step in (200, 400, 600))))
 
 
 def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snapshot, on_dev,
-          process=None, *, native=None, groups=None, geometry=None, prefetch=None, serializer=None):
+          process=None, *, native=None, groups=None, geometry=None, prefetch=None, serializer=None,
+          distributed_dev=False):
     process = process or TrainingProcess(parameters[0].device)
     transition_weight = run.get("args", {}).get("transition_weight", 1.)
+    repeat_weight = getattr(args, "repeated_forward_turn_weight", None)
     activation_checkpoint = getattr(args, "activation_checkpoint", "full")
     prefetch_steps = getattr(args, "prefetch_steps", 0)
     mixed = getattr(args, "s2_index", None) is not None
+    matched_expert = mixed and args.supervision == "matched_expert"
     monitored_gdn = (adapters[f"layers.{geometry.layer}.linear_attn.out_proj"][2].b
                      if geometry is not None else None)
     cuda = process.device.type == "cuda"
@@ -535,6 +651,9 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                     sources[source] = dict(totals)
                     sources[source]["loss"] = totals["loss_sum"] / totals["episodes"]
             row["supervision_by_source"] = sources
+        if matched_expert:
+            row["supervised_steps"] = actions
+            row["masked_disagreement_steps"] = sum(rank["masked_disagreement_steps"] for rank in rank_metrics)
         if args.profile:
             times = [rank["component_seconds"] for rank in rank_metrics]
             components = {name for stage in times for name in stage}
@@ -574,8 +693,13 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                      and provenance.get("published_step") == step)
         if snapshot_due() and not published:
             on_snapshot(step, state_path)
-        if dev_due() and not (args.out / f"dev_step_{step:06d}.json").exists():
+        return dev_due() and not (args.out / f"dev_step_{step:06d}.json").exists()
+
+    def evaluate_dev():
+        if distributed_dev:
             on_dev(step)
+        else:
+            process.primary_call(on_dev, step)
 
     signals = (signal.SIGINT, signal.SIGTERM)
     previous = {sig: signal.signal(sig, stop) for sig in signals}
@@ -586,7 +710,8 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
         with ExitStack() as stack:
             process.primary_call(open_journal, stack)
             if args.resume:
-                process.primary_call(repair_publications)
+                if process.primary_call(repair_publications):
+                    evaluate_dev()
                 model.train()
             else:
                 save()
@@ -609,7 +734,7 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                             scheduled_through = target
                 batch = sampler.next_batch()
                 local_batch = local_episodes(batch, process.rank, process.world_size)
-                losses, actions = [], 0
+                losses, actions, masked_steps = [], 0, 0
                 lr = optimizer.param_groups[0]["lr"]
                 assigned = [ep.uid for ep in local_batch]
                 geometry_totals = defaultdict(float)
@@ -646,6 +771,7 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                             else:
                                 logits = supervised_forward(model, sequence, args.attention, **forward_args)
                         with timed(model, "loss_backward"):
+                            supervised = len(sequence.groups)
                             if not mixed:
                                 per_action = action_losses(logits, sequence)
                             else:
@@ -658,9 +784,24 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                                               differing_actions=int(differing.sum()),
                                               differing_loss_sum=float(per_step.masked_fill(~differing, 0).sum()),
                                               matching_loss_sum=float(per_step.masked_fill(differing, 0).sum())))
-                                source["loss_sum"] += float(per_step.mean())
-                            loss = (per_action.mean() if transition_weight == 1. else
-                                    transition_weighted_mean(per_action, episode.actions, transition_weight))
+                                if not matched_expert:
+                                    source["loss_sum"] += float(per_step.mean())
+                            if matched_expert:
+                                loss, supervised = matched_expert_loss(per_action, matched_expert_mask(episode))
+                                masked = len(sequence.groups) - supervised
+                                masked_steps += masked
+                                source.update(supervised_steps=supervised, masked_disagreement_steps=masked,
+                                              zero_supervision_episodes=int(supervised == 0))
+                                source["loss_sum"] += float(loss.detach())
+                                if not supervised:
+                                    logger.warning("Episode %s has no matching supervision at step %d on rank %d",
+                                                   episode.uid, step + 1, process.rank)
+                            elif mixed and repeat_weight is not None and getattr(episode, "frame_root", None):
+                                loss, repeated = repeated_turn_loss(per_action, episode, repeat_weight)
+                                source["repeated_forward_turn_actions"] += repeated
+                            else:
+                                loss = (per_action.mean() if transition_weight == 1. else
+                                        transition_weighted_mean(per_action, episode.actions, transition_weight))
                             if geometry is not None:
                                 auxiliary, components = geometry.loss(episode, readout[0])
                                 if decompose:
@@ -674,7 +815,7 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                             (loss / len(batch)).backward()
                             del per_action
                         losses.append(float(loss.detach()))
-                        actions += len(sequence.groups)
+                        actions += supervised
                         del sequence, logits, loss
                     except Exception as exc:
                         exc.add_note(f"SFT step {step + 1}, rank {process.rank}, episode {episode.uid}")
@@ -719,6 +860,8 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                              peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30 if cuda else 0)
                 if mixed:
                     local["supervision_by_source"] = {key: dict(value) for key, value in sources.items()}
+                if matched_expert:
+                    local.update(supervised_steps=actions, masked_disagreement_steps=masked_steps)
                 if geometry is not None:
                     local["geometry_loss_sum"] = dict(geometry_totals)
                 if model._stage_timer is not None:
@@ -735,7 +878,7 @@ def train(model, adapters, parameters, sampler, run, args, get_sequence, on_snap
                 if snapshot:
                     process.primary_call(on_snapshot, step, state_path)
                 if evaluation:
-                    process.primary_call(on_dev, step)
+                    evaluate_dev()
                     model.train()
                 stopping, = process.reduce([interrupted], ReduceOp.MAX)
             if stopping:
