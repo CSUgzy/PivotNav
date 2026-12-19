@@ -82,6 +82,7 @@ def stage():
     sampled_results = read_results(sampled)
     methods, rescued = scores_for((*METHODS, "Self-rewind native", "CoRe native", "RGB-Diff-K",
                                    "Action-Transition-K"), plan, results, originals)
+    executed = {**results, **sampled_results}
     report = dict(
         status="complete", stage2_fingerprints=verify_frozen(), methods=methods,
         cohort_size=dict(failures=len(failures), successes=len(successes)),
@@ -90,6 +91,9 @@ def stage():
                 for name in ("Random-K", "Action-matched Random-K", "Self-rewind", "Self-rewind native", "DTG+Top2")},
         accounting=dict(actual_greedy_and_baseline_suffix_steps=sum(row["steps"] for row in results.values()),
                         actual_sample_paired_steps=sum(row["steps"] for row in sampled_results.values()),
+                        actual_prefix_replay_steps=sum(row["prefix_replay_steps"] for row in executed.values()),
+                        actual_total_branch_steps=sum(row["steps"] + row["prefix_replay_steps"]
+                                                      for row in executed.values()),
                         logical_branches=sum(len(keys) for variants in plan.values() for keys in variants.values()),
                         unique_primary_branches=len(results), unique_sampled_branches=len(sampled_results),
                         main_scan_steps=sum(len(row["actions"]) for row in originals.values()) +

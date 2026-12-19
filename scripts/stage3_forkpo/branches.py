@@ -78,6 +78,7 @@ def run_episode(env, episode, model, row, keys):
     expert = ShortestPathFollower(env.sim, goal_radius=3., return_one_hot=False, stop_on_error=True)
     prefix_step = 0
     for step, group in sorted(by_step.items()):
+        replay_steps = step - prefix_step
         while prefix_step < step:
             original = record["actions"][prefix_step]
             rgb = replay_step(env, model, uid, prefix_step, rgb, original, native=False)
@@ -88,7 +89,7 @@ def run_episode(env, episode, model, row, keys):
         if live:
             model.call(operation="snapshot", uid=uid)
             anchor = snapshot(env, rgb)
-        for key in sorted(group, key=lambda value: json.dumps(value)):
+        for number, key in enumerate(sorted(group, key=lambda value: json.dumps(value))):
             actual = key[:]
             if actual[2] is None:
                 actual[2] = expert_action(expert, env)
@@ -96,7 +97,8 @@ def run_episode(env, episode, model, row, keys):
                 model.call(operation="rewind", uid=uid, seed=key[7] if key[3] == "sample" else None)
                 rgb = rewind(env, anchor)
             output = execute(env, model, record, rgb, actual, gt, expert)
-            atomic_json(key_path(key), dict(key=actual, requested_key=key, **output))
+            atomic_json(key_path(key), dict(key=actual, requested_key=key,
+                                             prefix_replay_steps=replay_steps if number == 0 else 0, **output))
             if output["steps"]:
                 model.call(operation="rewind", uid=uid)
                 rgb = rewind(env, anchor)

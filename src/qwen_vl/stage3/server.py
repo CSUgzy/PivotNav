@@ -30,6 +30,8 @@ def main():
 
             model, serializer = load_checkpoint(args.checkpoint, args.model_path)
             session = Stage3Session(model, serializer)
+            policy_version = None
+            adapters = native = None
 
         def send(status, **response):
             print(json.dumps(dict(status=status, **response), allow_nan=False), file=protocol, flush=True)
@@ -43,8 +45,29 @@ def main():
                     uid = request.pop("uid", None)
                     response = {}
                     if operation == "reset":
+                        expected_policy = request.pop("policy_version", policy_version)
+                        if expected_policy != policy_version:
+                            raise ValueError("Requested policy version is not loaded")
                         torch.cuda.reset_peak_memory_stats()
                         session.reset(uid, **request)
+                        response = dict(policy_version=policy_version)
+                    elif operation == "load_policy":
+                        from qwen_vl.training.adapters import (
+                            add_adapters, configure_native, restore_adapters, restore_native,
+                        )
+
+                        state = torch.load(request["path"], map_location="cpu", weights_only=True)
+                        if state["version"] != request["version"]:
+                            raise ValueError("Policy snapshot version mismatch")
+                        if adapters is None:
+                            adapters = add_adapters(model, request["rank"], request["alpha"])
+                            native = configure_native(model, "gdn")
+                        restore_adapters(adapters, state["adapters"])
+                        restore_native(native, state["native"])
+                        model.requires_grad_(False)
+                        session = Stage3Session(model, serializer)
+                        policy_version = state["version"]
+                        response = dict(policy_version=policy_version)
                     elif operation == "action":
                         with decode_rgb(request, rgb) as frame:
                             request.pop("rgb_shared", None)
@@ -53,7 +76,7 @@ def main():
                         with decode_rgb(request, rgb) as frame:
                             response = session.probe(uid, request["step"], frame, include_greedy=True)
                     elif operation == "snapshot":
-                        response = session.save_anchor(uid)
+                        response = session.save_anchor(uid, **request)
                     elif operation == "rewind":
                         response = session.rewind(uid, **request)
                     elif operation == "digest":

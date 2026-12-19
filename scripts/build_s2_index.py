@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--count", type=int, help="Even number of online episodes to index. Defaults to all valid episodes.")
     parser.add_argument("--corrections", type=Path, help="Use the audited complementary paper mix")
     parser.add_argument("--seed", type=int, default=429)
+    parser.add_argument("--workers", type=int, default=1, help="Threads for episode/frame verification")
     parser.add_argument("--base-model", type=Path, default=ROOT / "checkpoints/Qwen3.5-4B")
     args = parser.parse_args()
     contract = json.loads((args.collection / "contract.json").read_text())
@@ -35,7 +36,7 @@ def main():
     serializer = EpisodeSerializer(AutoProcessor.from_pretrained(args.base_model, local_files_only=True),
                                    navigation["config"])
     audit = build_dagger_index(args.s1_index, args.collection, args.count, args.seed, args.out, serializer,
-                               corrections=args.corrections)
+                               corrections=args.corrections, workers=args.workers)
     print(json.dumps(audit, indent=2))
 
 

@@ -2,13 +2,15 @@
 
 import hashlib
 import time
+from copy import copy
 
 import numpy as np
 import torch
 
 from qwen_vl.contracts import HABITAT_IDS, parse_action
-from qwen_vl.stream.cache import assert_state_dtypes
-from qwen_vl.stream.session import StreamSession
+from qwen_vl.stream.cache import assert_state_dtypes, fork_stream_cache
+from qwen_vl.stream.session import SessionState, StreamSession
+from qwen_vl.stage3.action_forward import commit_leaf, forced_response, response_depth
 
 
 GDN_LAYERS = (2, 6, 10, 14, 18, 22, 26, 30)
@@ -17,23 +19,26 @@ GDN_LAYERS = (2, 6, 10, 14, 18, 22, 26, 30)
 class Stage3Session(StreamSession):
     @torch.inference_mode()
     def reset(self, episode_uid, instruction, seed=429):
-        self.anchor = None
+        self.anchors = {}
         super().reset(episode_uid, instruction)
         if tuple(self.memory.scorers) != GDN_LAYERS or self.memory.spec.statistic != "net_state_drift":
             raise ValueError("ForkPO requires the eight frozen net_state_drift scoring layers")
         self.rng = torch.Generator(device="cpu").manual_seed(seed)
 
     @torch.inference_mode()
-    def save_anchor(self, uid):
+    def save_anchor(self, uid, name="default"):
         self._check_session(uid)
         if self.memory.segment_kind is not None or any(group.end is None for group in self.memory.groups):
             raise ValueError("Anchor requires a closed response group")
         if any(scorer.pending for scorer in self.memory.scorers.values()):
             raise ValueError("Anchor requires flushed response scorers")
-        self.anchor = None
         start = time.perf_counter()
-        self.anchor = (self.next_step, self._state().clone(), self.rope(), self.rng.get_state())
-        torch.cuda.synchronize()
+        state = self._state()
+        # Native attention appends and promotions replace K/V tensors. Only GDN
+        # updates cache tensors in place, so fork those and share immutable K/V.
+        saved = SessionState(fork_stream_cache(state.cache), state.memory.clone(),
+                             copy(state.positions), state.memory_step)
+        self.anchors[name] = (self.next_step, saved, self.rope(), self.rng.get_state())
         return dict(seconds=time.perf_counter() - start, step=self.next_step)
 
     def rope(self):
@@ -41,13 +46,14 @@ class Stage3Session(StreamSession):
         return None if rope is None else rope.clone()
 
     @torch.inference_mode()
-    def rewind(self, uid, seed=None):
+    def rewind(self, uid, seed=None, name="default"):
         self._check_session(uid, allow_proposal=True)
-        if self.anchor is None:
+        if name not in self.anchors:
             raise ValueError("No saved anchor")
         start = time.perf_counter()
-        step, state, rope, rng = self.anchor
-        self._load_state(state.clone())
+        step, state, rope, rng = self.anchors[name]
+        self._load_state(SessionState(fork_stream_cache(state.cache), state.memory.clone(),
+                                      copy(state.positions), state.memory_step))
         self.model.backbone.model.rope_deltas = None if rope is None else rope.clone()
         self.next_step = step
         self.last_request = self.last_result = self.pending_proposal = None
@@ -87,16 +93,38 @@ class Stage3Session(StreamSession):
             visit(hidden, range(len(codes)), 0, 0.)
         finally:
             self._load_state(root)
-        scores = torch.stack(scores)
+        return self._score_signals(torch.stack(scores))
+
+    def _score_signals(self, scores):
         probabilities = scores.softmax(0)
         values = probabilities.tolist()
         logs = scores.tolist()
-        indices = sorted(range(len(codes)), key=lambda index: (-logs[index], index))
+        indices = sorted(range(len(HABITAT_IDS)), key=lambda index: (-logs[index], index))
         return dict(log_probs=dict(zip(HABITAT_IDS, logs)), probabilities=dict(zip(HABITAT_IDS, values)),
                     ranked=[HABITAT_IDS[i] for i in indices], margin=values[indices[0]] - values[indices[1]])
 
+    def _batched_actions(self, hidden):
+        eos = self.serializer.eos
+        codes = ((28164, 61846, eos), (15834, 18440, eos), (15834, 20549, eos), (48964, eos))
+        if tuple(map(tuple, self.serializer.action_ids)) != codes:
+            raise ValueError("Canonical Stage 3 action tokenization changed")
+        first, second = (48964, 28164, 15834), (61846, 18440, 20549)
+        head = self.model.backbone.lm_head
+        root = head(hidden[0, -1]).float().log_softmax(-1)
+        depth1 = response_depth(self, first)
+        parents = torch.tensor((1, 2, 2), device=hidden.device)
+        depth2 = response_depth(self, second, depth1, parents)
+        # Keep the native LM-head shape when scoring each private predictor.
+        first_logp = [head(row[0]).float().log_softmax(-1) for row in depth1[0]]
+        second_logp = [head(row[0]).float().log_softmax(-1) for row in depth2[0]]
+        scores = [root[code[0]] + first_logp[parent][code[1]] + logp[eos]
+                  for code, parent, logp in zip(codes, (1, 2, 2), second_logp)]
+        scores.append(root[first[0]] + first_logp[0][eos])
+        return self._score_signals(torch.stack(scores)), (depth1, depth2)
+
     @torch.inference_mode()
-    def action(self, uid, step, rgb, *, action=None, replay_tokens=None, score=False, sample=False, cap=False):
+    def action(self, uid, step, rgb, *, action=None, replay_tokens=None, score=False, sample=False,
+               cap=False, policy_trace=False, batched=False):
         self._check_session(uid)
         if step != self.next_step or step != self.memory_step:
             raise ValueError("Physical and model steps differ")
@@ -110,15 +138,20 @@ class Stage3Session(StreamSession):
         observed = self._state()
         scoring = 0.
         signals = {}
+        depths = None
         if score or sample:
             tick = time.perf_counter()
-            signals = self.score_actions(hidden)
+            if batched and (sample or (action is not None and replay_tokens is None)):
+                signals, depths = self._batched_actions(hidden)
+            else:
+                signals = self.score_actions(hidden)
             scoring = time.perf_counter() - tick
         if score:
             signals["gdn"] = {gdn: float(self.memory.groups[-1].scores[attention])
                               for gdn, attention in self.memory.spec.scoring_pairs}
 
         forced_stop = False
+        sampled_action = None
         if action is None and not sample:
             if cap:
                 self._load_state(observed.fork_response())
@@ -134,6 +167,7 @@ class Stage3Session(StreamSession):
             if action is None:
                 probabilities = torch.tensor([signals["probabilities"][a] for a in HABITAT_IDS])
                 action = HABITAT_IDS[int(torch.multinomial(probabilities, 1, generator=self.rng))]
+                sampled_action = action
                 if cap and action != 0:
                     forced_stop, action = True, 0
             tokens = self.serializer.action_ids[HABITAT_IDS.index(action)] if replay_tokens is None else replay_tokens
@@ -144,11 +178,24 @@ class Stage3Session(StreamSession):
                                                             clean_up_tokenization_spaces=False)
                 if HABITAT_IDS[parse_action(response)] != action:
                     raise ValueError("Replayed response differs from executed action")
-            for token in tokens:
-                self._write_response_token(token)
+            if depths is not None:
+                index = HABITAT_IDS.index(action)
+                slots = (0,) if action == 0 else ((1 if index == 0 else 2), index)
+                commit_leaf(self, depths[:len(slots)], slots)
+                self._write_response_token(self.serializer.eos)
+            elif batched and replay_tokens is None:
+                forced_response(self, tokens)
+            else:
+                for token in tokens:
+                    self._write_response_token(token)
         self.memory.close_group(self.positions.logical_token_count)
         self.next_step += 1
         self.memory_step += 1
+        if policy_trace:
+            signals["sampled_action"] = sampled_action
+            signals["retained_frames"] = {
+                str(layer): bank.frame_sources.tolist() for layer, bank in self.memory.running.items()
+            }
         torch.cuda.synchronize()
         return dict(action=action, tokens=tokens, forced_stop=forced_stop, observation_seconds=observations,
                     scoring_seconds=scoring, seconds=time.perf_counter() - started, **signals)

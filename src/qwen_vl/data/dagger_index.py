@@ -1,8 +1,10 @@
 """Verified mixed S1/S2 manifests. Online observations always follow executed actions."""
 
 import hashlib
+import io
 import json
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -91,8 +93,15 @@ def _validate_actions(executed, expert, proposed, termination, cap):
     raise ValueError("DAgger executed actions and termination disagree")
 
 
-def _audit_episode(collection, path, parent, serializer, context, cap, stop_step=None):
-    entry = _json(path)
+def _audit_episode(collection, path, parent, serializer, context, cap, stop_step=None, *, prefix=None,
+                   expected_episode_sha256=None, expected_keep=None):
+    raw_episode = path.read_bytes()
+    episode_digest = hashlib.sha256(raw_episode).hexdigest()
+    if expected_episode_sha256 is not None and episode_digest != expected_episode_sha256:
+        raise ValueError(f"Raw paper episode differs from its audit: {parent.uid}")
+    entry = json.loads(raw_episode.decode("utf-8"))
+    if expected_keep is not None and entry["raw_rollout_metrics"]["keep"] != expected_keep:
+        raise ValueError(f"Paper retention differs from raw rollout: {parent.uid}")
     if entry.get("dataset") != parent.dataset or str(entry.get("episode_id")) != parent.episode_id:
         raise ValueError(f"DAgger source differs from the frozen index: {path}")
     if entry.get("instruction") != parent.instruction or entry.get("source_scene", entry.get("scene_id")) != parent.scene:
@@ -105,7 +114,8 @@ def _audit_episode(collection, path, parent, serializer, context, cap, stop_step
     proposed = [r["proposed_action"] for r in rows]
     termination = entry["termination"]
     _validate_actions(executed, expert, proposed, termination, cap)
-    prefix = serializer.encode_prefix(parent.instruction)["input_ids"].numel()
+    if prefix is None:
+        prefix = serializer.encode_prefix(parent.instruction)["input_ids"].numel()
     maximum = context["max_logical_context_tokens"]
     observation = context["observation_tokens"]
     separator = len(context["separator_ids"])
@@ -129,9 +139,10 @@ def _audit_episode(collection, path, parent, serializer, context, cap, stop_step
         raise ValueError(f"DAgger frame digests differ in {path}")
     for name, expected in zip(expected_names, digests):
         frame = _contained(collection, Path(frame_dir) / name)
-        if sha256(frame) != expected:
+        raw_frame = frame.read_bytes()
+        if hashlib.sha256(raw_frame).hexdigest() != expected:
             raise ValueError(f"DAgger frame digest mismatch: {frame}")
-        with Image.open(frame) as image:
+        with Image.open(io.BytesIO(raw_frame)) as image:
             if (image.format, image.mode, image.size) != ("PNG", "RGB", (640, 480)):
                 raise ValueError(f"Invalid DAgger frame: {frame}")
             image.verify()
@@ -149,10 +160,10 @@ def _audit_episode(collection, path, parent, serializer, context, cap, stop_step
                 executed_actions=executed, expert_actions=expert, proposed_actions=proposed,
                 interventions=[r.get("interventions", r["intervention"]) for r in rows],
                 takeover_ids=[r["takeover_id"] for r in rows], termination=termination,
-                logical_token_reservation=reserve, episode_digest=sha256(path))
+                logical_token_reservation=reserve, episode_digest=episode_digest)
 
 
-def build_dagger_index(s1_index, collection, count, seed, out, serializer, *, corrections=None):
+def build_dagger_index(s1_index, collection, count, seed, out, serializer, *, corrections=None, workers=1):
     s1_index, collection, out = (Path(p).resolve() for p in (s1_index, collection, out))
     parent, episodes = load_index(s1_index)
     if parent["version"] != 2:
@@ -204,15 +215,55 @@ def build_dagger_index(s1_index, collection, count, seed, out, serializer, *, co
                 or set(audited["episodes"]) != set(proposed) or audited["status"] != "go"):
             raise ValueError("Corrections must pass the audit and cover the frozen cohort")
         online = []
-        for path, ep in ready:
-            finding = audited["episodes"][ep.uid]
-            if finding["raw_episode_sha256"] != sha256(path):
-                raise ValueError(f"Raw paper episode differs from its audit: {ep.uid}")
-            if finding["keep"] != _json(path)["raw_rollout_metrics"]["keep"]:
-                raise ValueError(f"Paper retention differs from raw rollout: {ep.uid}")
-            if finding["keep"]:
-                online.append(_audit_episode(collection, path, ep, serializer, context, cap,
-                                             stop_step=finding["stop_step"]))
+        if workers <= 1:
+            for path, ep in ready:
+                finding = audited["episodes"][ep.uid]
+                if finding["keep"]:
+                    online.append(_audit_episode(
+                        collection, path, ep, serializer, context, cap,
+                        stop_step=finding["stop_step"],
+                        expected_episode_sha256=finding["raw_episode_sha256"],
+                        expected_keep=True,
+                    ))
+                else:
+                    raw_ep = path.read_bytes()
+                    if hashlib.sha256(raw_ep).hexdigest() != finding["raw_episode_sha256"]:
+                        raise ValueError(f"Raw paper episode differs from its audit: {ep.uid}")
+                    if json.loads(raw_ep.decode("utf-8"))["raw_rollout_metrics"]["keep"] != finding["keep"]:
+                        raise ValueError(f"Paper retention differs from raw rollout: {ep.uid}")
+        else:
+            prefixes = {
+                ep.uid: serializer.encode_prefix(ep.instruction)["input_ids"].numel()
+                for path, ep in ready if audited["episodes"][ep.uid]["keep"]
+            }
+
+            def _verify_one(item):
+                path, ep = item
+                finding = audited["episodes"][ep.uid]
+                if finding["keep"]:
+                    return _audit_episode(
+                        collection, path, ep, serializer, context, cap,
+                        stop_step=finding["stop_step"],
+                        prefix=prefixes[ep.uid],
+                        expected_episode_sha256=finding["raw_episode_sha256"],
+                        expected_keep=True,
+                    )
+                raw_ep = path.read_bytes()
+                if hashlib.sha256(raw_ep).hexdigest() != finding["raw_episode_sha256"]:
+                    raise ValueError(f"Raw paper episode differs from its audit: {ep.uid}")
+                if json.loads(raw_ep.decode("utf-8"))["raw_rollout_metrics"]["keep"] != finding["keep"]:
+                    raise ValueError(f"Paper retention differs from raw rollout: {ep.uid}")
+                return None
+
+            done = 0
+            total_ready = len(ready)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for row in pool.map(_verify_one, ready):
+                    if row is not None:
+                        online.append(row)
+                    done += 1
+                    if done % 2000 == 0 or done == total_ready:
+                        print(f"  indexed {done}/{total_ready} (online_kept={len(online)})", flush=True)
         selected_uids = {row["source_uid"] for row in online}
         replay = [uid for uid in proposed if uid not in selected_uids]
         count = len(proposed)

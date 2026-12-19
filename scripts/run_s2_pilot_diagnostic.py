@@ -36,8 +36,9 @@ def rollout_diagnostics(rows):
             counts["stationary_last_48"] += 1
             counts["spin_last_48"] += int(tail[0] in (2, 3) and len(set(tail)) == 1)
             counts["blocked_forward_last_48"] += int(1 in tail)
-    return dict(counts, turn_steps=actions[2] + actions[3], executed_steps=actions.total(),
-                turn_fraction=(actions[2] + actions[3]) / actions.total())
+    total_actions = sum(actions.values())
+    return dict(counts, turn_steps=actions[2] + actions[3], executed_steps=total_actions,
+                turn_fraction=(actions[2] + actions[3]) / total_actions)
 
 
 def matched_comparison(variant, pilot, baseline_dir, checkpoint, panel_sha, checks):

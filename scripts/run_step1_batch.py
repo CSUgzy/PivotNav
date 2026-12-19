@@ -119,11 +119,12 @@ def verify_snapshot(args, arm, frozen, uids, order, snapshot):
         raise ValueError(f"Training journal did not consume the frozen first epoch: {journal}")
 
 
-def evaluate_snapshot(args, arm, panel, checkpoint, *, frame_selector="checkpoint", report_frames=False):
+def evaluate_snapshot(args, arm, panel, checkpoint, *, frame_selector="checkpoint", report_frames=False,
+                      output_directory="dev_exact"):
     plans, jobs = [], []
     for dataset, spec in evaluate.DATASETS.items():
         cohort = panel["datasets"][dataset]
-        out = args.out / arm / "dev_exact" / dataset
+        out = args.out / arm / output_directory / dataset
         launch = stage0.evaluation_args(args, dataset, checkpoint, out)
         launch.stream_worker_logs = True
         launch.evaluator_source = getattr(args, "evaluator_source", None)
